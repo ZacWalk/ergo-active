@@ -23,22 +23,27 @@
 class desktop_activity_store final : public activity_store
 {
 public:
-	desktop_activity_store()
+	// The user's application data, or `folder` where one is given. One that does not save reads the files and leaves
+	// them, and their folder, as they are.
+	explicit desktop_activity_store(const bool saves = true, const core::folder_path& folder = {}) : _saves(saves)
 	{
 		const auto app_data = platform::known_path(platform::known_folder::roaming_app_data);
-		if (app_data.is_empty())
+		if (folder.is_empty() && app_data.is_empty())
 		{
 			_diagnostic = "The roaming application-data folder is unavailable.";
 			return;
 		}
 
-		_root = app_data.combine("ergo-active");
-		const auto created = platform::create_folder(_root);
-		if (!created.success() && !platform::is_directory(_root))
+		_root = folder.is_empty() ? app_data.combine("ergo-active") : folder;
+		if (_saves)
 		{
-			_diagnostic = "Could not create " + std::string(_root.text());
-			if (!created.error_message.empty()) _diagnostic += ": " + created.error_message;
-			return;
+			const auto created = platform::create_folder(_root);
+			if (!created.success() && !platform::is_directory(_root))
+			{
+				_diagnostic = "Could not create " + std::string(_root.text());
+				if (!created.error_message.empty()) _diagnostic += ": " + created.error_message;
+				return;
+			}
 		}
 		_ready = true;
 	}
@@ -81,6 +86,7 @@ public:
 
 private:
 	core::folder_path _root;
+	bool _saves = true;
 	bool _ready = false;
 	std::string _diagnostic;
 
@@ -124,6 +130,7 @@ private:
 
 	activity_store_result write_bytes(const std::string_view name, const std::span<const uint8_t> value) const
 	{
+		if (!_saves) return {};
 		const auto destination = file_path(name);
 		if (destination.is_empty())
 			return failure(_diagnostic.empty() ? "The activity-data folder is unavailable." : _diagnostic);
@@ -146,33 +153,43 @@ private:
 class desktop_settings final : public settings_store
 {
 public:
-	desktop_settings() : _settings(platform::create_registry_settings("Software\\ergo-active")) {}
-
+	// The break interval, a whole number of minutes in the process's settings: on Windows the HKCU\Software\ergo-active
+	// key every release has kept it in, as a DWORD, where it is there. What an agent session writes there libdesktop
+	// keeps in memory, so a session changes nothing the user's next start finds.
 	int load_delay(const int minimum, const int maximum, const int fallback) const override
 	{
-		uint32_t value = 0;
-		if (_settings && _settings->read({}, "Delay", value))
-			return std::clamp(static_cast<int>(value), minimum, maximum);
+		if (const auto delay = platform::settings()->get<int>({}, "Delay")) return std::clamp(*delay, minimum, maximum);
 		return fallback;
 	}
 
 	bool save_delay(const int delay) const override
 	{
-		if (_settings && _settings->write({}, "Delay", static_cast<uint32_t>(delay)))
+		if (platform::settings()->write({}, "Delay", delay))
 		{
 			_diagnostic.clear();
 			return true;
 		}
 
-		_diagnostic = "Could not save HKCU\\Software\\ergo-active\\Delay.";
+		_diagnostic = "Could not save the Delay setting.";
 		return false;
 	}
 
 	std::string diagnostics() const override { return _diagnostic; }
 
 private:
-	platform::setting_file_ptr _settings;
 	mutable std::string _diagnostic;
+};
+
+// Whether the screen is locked, as the system says each time it is asked: a locked session counts as time away.
+class desktop_session_state final : public session_monitor
+{
+public:
+	void poll() override { _locked = platform::is_screen_locked(); }
+	bool is_locked() const override { return _locked; }
+	void set_locked(const bool locked) override { _locked = locked; }
+
+private:
+	bool _locked = false;
 };
 
 class desktop_clipboard final : public clipboard_service
@@ -190,18 +207,23 @@ public:
 class desktop_uptime final : public uptime_service
 {
 public:
-	uint64_t milliseconds() override
-	{
-		return static_cast<uint64_t>(std::max(0.0, platform::monotonic_seconds()) * 1000.0);
-	}
+	uint64_t milliseconds() override { return static_cast<uint64_t>(std::max<int64_t>(0, core::now_ms())); }
 };
 
 class desktop_tray final : public tray_service
 {
 public:
+	// One that is not shown installs nothing, so the dashboard reminds in its window.
+	explicit desktop_tray(const bool shown = true) : _shown(shown) {}
+
 	bool install(std::function<void()> restore, std::function<void(core::pointi, bool)> context_menu,
 	             std::function<void()> end_session) override
 	{
+		if (!_shown)
+		{
+			_diagnostic = "an agent session shows no tray icon";
+			return false;
+		}
 		_restore = std::move(restore);
 		_context_menu = std::move(context_menu);
 		_end_session = std::move(end_session);
@@ -271,6 +293,7 @@ public:
 
 private:
 	static constexpr int IconSize = 16;
+	bool _shown = true;
 	platform::tray_service_ptr _service;
 	std::vector<uint32_t> _pixels;
 	std::string _diagnostic;

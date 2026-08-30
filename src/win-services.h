@@ -1,8 +1,8 @@
 // win-services.h - The explicitly app-native Windows monitoring seam.
 //
-// GetLastInputInfo and the session state are domain inputs that do not belong
-// in libdesktop's generic GUI or persistence services.  Tray, settings and
-// files are deliberately absent: desktop-services.h routes those through
+// GetLastInputInfo is a domain input that does not belong in libdesktop's
+// generic GUI or persistence services.  Tray, settings, files and the session's
+// lock are deliberately absent: desktop-services.h routes those through
 // libdesktop.
 
 #pragma once
@@ -60,26 +60,4 @@ private:
 
 	DWORD _last_input_tick = 0;
 	POINT _last_mouse = {};
-};
-
-class win_session_state final : public session_monitor
-{
-public:
-	void poll() override
-	{
-		const HDESK desktop = OpenInputDesktop(0, FALSE, GENERIC_READ);
-		if (desktop == nullptr) return;
-
-		wchar_t name[64] = {};
-		DWORD bytes = 0;
-		if (GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &bytes))
-			_locked = wcscmp(name, L"Winlogon") == 0;
-		CloseDesktop(desktop);
-	}
-
-	bool is_locked() const override { return _locked; }
-	void set_locked(const bool locked) override { _locked = locked; }
-
-private:
-	bool _locked = false;
 };

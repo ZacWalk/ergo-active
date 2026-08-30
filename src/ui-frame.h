@@ -8,6 +8,7 @@
 
 #include "libdesktop/platform.h"
 #include "libdesktop/ui.h"
+#include "libdesktop/ui/compose.h"
 #include "libdesktop/ui/controls.h"
 #include "libdesktop/ui/elements.h"
 #include "libdesktop/ui/shell.h"
@@ -72,8 +73,8 @@ public:
 		_clipboard(clipboard), _tray(tray),
 		_delay_control(MinDelay, MaxDelay, settings.load_delay(MinDelay, MaxDelay, 50))
 	{
-		_edit = make_edit();
-		_slider = ui::make_slider(MinDelay, MaxDelay, [this](const int value, const bool tracking)
+		_edit = make_delay_edit();
+		_slider = ui::slider(_delay_control.value(), MinDelay, MaxDelay, [this](const int value, const bool tracking)
 		{
 			_delay_control.set_value(value);
 			_slider_dragging = tracking;
@@ -82,7 +83,6 @@ public:
 			if (!tracking) _slider_dragging = false;
 			if (_window) _window->invalidate();
 		});
-		_slider->set_pos(_delay_control.value());
 		install_menu();
 
 		_canvas = std::make_shared<ui::canvas_element>([this](render::draw_context& dc, const core::recti area)
@@ -114,15 +114,21 @@ public:
 	const std::vector<ui::command_ptr>& menus() const { return _menus; }
 	ui::element_ptr content() const { return _content; }
 
-	void attach(const ui::frame_ptr& window)
+	void attach(const ui::window_frame_ptr& window)
 	{
 		_window = window;
 		_last_timer_ms = _clock.milliseconds();
 		if (_usage.take_break_while_closed()) _daily.record_break();
-		if (!_tray.install([this] { restore(); }, [this](const core::pointi point, const bool keyboard_anchor)
-		{ show_tray_menu(point, keyboard_anchor); }, [this] { flush(); }))
-			core::log("ergo-active", "tray service unavailable: " + _tray.diagnostics());
+		_tray_installed = _tray.install([this] { restore(); },
+		                                [this](const core::pointi point, const bool keyboard_anchor)
+		{ show_tray_menu(point, keyboard_anchor); }, [this] { flush(); });
+		if (!_tray_installed) core::log("ergo-active", "tray service unavailable: " + _tray.diagnostics());
+		// Nothing would bring back a window hidden with no tray icon to restore it from.
+		_hide_command->visible = _tray_installed;
 	}
+
+	// Without one the dashboard closes rather than hides, and reminds in its window and title.
+	bool tray_available() const { return _tray_installed; }
 
 	void hide()
 	{
@@ -163,12 +169,18 @@ public:
 	bool editor_focused() const { return _edit && _edit->is_focused(); }
 	void focus_changed(bool has_focus, const ui::control_ptr& child);
 
+	// What an agent session's ui_state says the dashboard shows; today's figures move with every sample, so they are
+	// its status. And the slider and the box beside it, named by what they set.
+	std::string agent_view(core::json::writer& json) const;
+	bool agent_describe(const ui::element_ptr& e, ui::agent_element& description) const;
+
 	void on_timer();
 	void flush();
 
 #if defined(ERGO_ACTIVE_TESTS)
-	[[nodiscard]] std::string test_editor_text() const { return _edit ? _edit->window_text() : std::string{}; }
+	[[nodiscard]] std::string test_editor_text() const { return _edit ? _edit->text() : std::string{}; }
 	[[nodiscard]] int test_delay_value() const { return _delay_control.value(); }
+	[[nodiscard]] int test_slider_value() const { return _slider ? _slider->value() : 0; }
 	[[nodiscard]] bool test_editor_has_selection() const { return _editor_selected; }
 	[[nodiscard]] bool test_slider_dragging() const { return _slider_dragging; }
 	void test_editor_changed(std::string_view value) { editor_changed(value); }
@@ -177,6 +189,8 @@ public:
 	[[nodiscard]] int test_keyboard_ticks() const { return _daily.today().keyboard_ticks; }
 	[[nodiscard]] int test_locked_ticks() const { return _daily.today().locked_ticks; }
 	[[nodiscard]] int test_break_count() const { return _daily.today().break_count; }
+	[[nodiscard]] int test_idle_ticks() const { return _daily.today().idle_ticks; }
+	[[nodiscard]] bool test_hide_offered() const { return _hide_command->visible; }
 #endif
 
 private:
@@ -191,6 +205,19 @@ private:
 	static constexpr core::color32 RedColor = core::rgba(0xE0, 0x40, 0x40);
 	static constexpr core::color32 ChartMouseColor = core::rgba(0xE8, 0x8D, 0x2A);
 	static constexpr core::color32 PieOffColor = core::rgba(0x30, 0x30, 0x42);
+	// What the activity graph shades behind a whole break, and its legend's swatch: a quarter of the way from the
+	// background to green.
+	static constexpr core::color32 BreakBandColor = core::rgba(0x27, 0x46, 0x3E);
+	// Text sizes in pixels at 100%: what the dashboard says at a glance is largest.
+	static constexpr int TitleTextSize = 30;
+	static constexpr int ValueTextSize = 22;
+	static constexpr int ScoreTextSize = 20;
+	static constexpr int NoticeTextSize = 15;
+	static constexpr int LabelTextSize = 13;
+	static constexpr int CaptionTextSize = 12;
+	static constexpr int SemiBold = 600;
+	static constexpr std::string_view ActivityUnknownNotice =
+		"This desktop does not report keyboard and mouse activity";
 
 	usage_data _usage;
 	daily_stats _daily;
@@ -200,12 +227,13 @@ private:
 	settings_store& _settings;
 	clipboard_service& _clipboard;
 	tray_service& _tray;
-	ui::frame_ptr _window;
+	ui::window_frame_ptr _window;
 	std::shared_ptr<dashboard_content> _content;
 	std::shared_ptr<ui::canvas_element> _canvas;
-	ui::trackbar_ptr _slider;
+	ui::slider_control_ptr _slider;
 	ui::edit_ptr _edit;
 	std::vector<ui::command_ptr> _menus;
+	ui::command_ptr _hide_command;
 	delay_control _delay_control;
 	dashboard_layout _layout;
 	double _dpi = 1.0;
@@ -214,22 +242,29 @@ private:
 	bool _editor_selected = false;
 	bool _skip_close_prompt = false;
 	bool _session_ending = false;
+	bool _tray_installed = false;
+	bool _activity_known = true;
 	int _last_balloon_ticks = 0;
 	int _posture_tip_index = 0;
 	int _ticks_since_flush = 0;
 	bool _shutdown_flushed = false;
 	std::string _reported_persistence_error;
+	// The last reminder, shown in the window where there is no tray to show it, and the title that
+	// carries the tray tooltip's status there.
+	std::string _notice;
+	std::string _title;
 
 	static int scale(double dpi, double value) { return dashboard_layout::scale(dpi, value); }
 	static core::recti to_platform_rect(const dashboard_rect& rect)
 	{
 		return {rect.left, rect.top, rect.right, rect.bottom};
 	}
-	render::font_face font(int logical_size) const
+	render::font_face font(int logical_size, int weight = 400) const
 	{
 		render::font_desc desc;
 		desc.family = "Calibri";
 		desc.size = std::max(1, scale(_dpi, logical_size));
+		desc.weight = weight;
 		return render::make_font(desc);
 	}
 	static core::color32 blend(core::color32 base, core::color32 tint, float amount)
@@ -242,9 +277,10 @@ private:
 		draw.draw_rounded_rect(to_platform_rect(rect), core::color(color), radius);
 	}
 
+	// Text over what is already drawn, so a label on a card or a panel shows the card's own colour around it.
 	static void draw_text_box(render::draw_context& draw, std::string_view text, render::font_face text_font,
-	                          const dashboard_rect& rect, core::color32 text_color, core::color32 background,
-	                          bool center = false, bool right = false, bool vertical_center = false)
+	                          const dashboard_rect& rect, core::color32 text_color, bool center = false,
+	                          bool right = false, bool vertical_center = false)
 	{
 		if (text.empty() || rect.width() <= 0 || rect.height() <= 0) return;
 		const auto extent = draw.measure_text(text, text_font, render::text_style::single_line,
@@ -255,11 +291,10 @@ private:
 		int y = rect.top;
 		if (vertical_center) y = rect.top + (rect.height() - extent.cy) / 2;
 		const core::recti clip{x, y, x + std::max(1, extent.cx), y + std::max(1, extent.cy)};
-		draw.draw_rect(clip, core::color(background));
 		draw.draw_text(text, clip, text_font, render::text_style::single_line, core::color(text_color), {});
 	}
 
-	ui::edit_ptr make_edit()
+	ui::edit_ptr make_delay_edit()
 	{
 		ui::edit_styles styles;
 		styles.number = true;
@@ -267,8 +302,8 @@ private:
 		styles.rounded_corners = false;
 		styles.select_all_on_focus = true;
 		styles.font = render::font_face::dialog;
-		auto edit = ui::make_edit(styles, _delay_control.text(),
-		                          [this](const std::string& value) { editor_changed(value); });
+		auto edit = ui::text_input(_delay_control.text(), [this](const std::string& value) { editor_changed(value); },
+		                           styles);
 		edit->set_background(SurfaceColor);
 		return edit;
 	}
@@ -278,8 +313,10 @@ private:
 		std::string filtered;
 		for (const char c : value)
 			if (c >= '0' && c <= '9') filtered.push_back(c);
-		if (_edit && filtered != value) _edit->window_text(filtered);
+		if (_edit && filtered != value) _edit->text(filtered);
 		_delay_control.text_changed(filtered);
+		// The slider follows what is typed, so the two never disagree.
+		if (_slider) _slider->value(_delay_control.value());
 		_editor_selected = false;
 		if (_window) _window->invalidate();
 	}
@@ -287,12 +324,14 @@ private:
 	void install_menu()
 	{
 		auto hide_command = std::make_shared<ui::command>();
+		hide_command->id = "file_hide_to_tray";
 		hide_command->text = "Hide to tray";
 		hide_command->invoke = [this]
 		{
 			hide();
 		};
 		auto exit_command = std::make_shared<ui::command>();
+		exit_command->id = "file_exit";
 		exit_command->text = "Exit";
 		exit_command->invoke = [this]
 		{
@@ -304,6 +343,7 @@ private:
 		{
 			return std::vector<ui::command_ptr>{hide_command, exit_command};
 		};
+		_hide_command = hide_command;
 		_menus = {file};
 	}
 
@@ -328,7 +368,7 @@ private:
 
 	void sync_editor_from_delay()
 	{
-		if (_edit) _edit->window_text(_delay_control.text());
+		if (_edit) _edit->text(_delay_control.text());
 	}
 
 	void report_persistence_error(std::string_view kind, std::string_view diagnostic)
@@ -354,8 +394,10 @@ private:
 			"Check your posture - sit up straight",
 		};
 		const auto message = std::format("You have not had a 3 minute break for {} or more minutes!", last_break);
-		const auto tip = std::format("{}\n{}", message, tips[_posture_tip_index++ % std::size(tips)]);
+		const auto posture = tips[_posture_tip_index++ % std::size(tips)];
+		const auto tip = std::format("{}\n{}", message, posture);
 		_tray.show_balloon("ergo-active - Take a Break!", tip, message);
+		if (!_tray_installed) set_notice(std::format("Take a break! {}.", posture));
 		_last_balloon_ticks = 0;
 	}
 
@@ -364,24 +406,39 @@ private:
 		_tray.show_balloon("ergo-active - 20-20-20 Rule",
 		                   "Look at something 20 feet away for 20 seconds.\nYour eyes will thank you!",
 		                   "Eye break reminder");
+		if (!_tray_installed) set_notice("Look at something 20 feet away for 20 seconds.");
 		_last_balloon_ticks = 0;
 	}
 
-	static core::surface_ptr make_surface(int width, int height, const std::vector<core::color32>& pixels)
+	void set_notice(std::string text)
+	{
+		_notice = std::move(text);
+		if (_window) _window->invalidate();
+	}
+
+	// Opaque, or with each pixel's own straight alpha where `alpha` is set, so what is clear shows what is under it.
+	static core::surface_ptr make_surface(int width, int height, const std::vector<core::color32>& pixels,
+	                                      const bool alpha = false)
 	{
 		if (width <= 0 || height <= 0) return {};
 		const auto surface = std::make_shared<core::surface>();
-		surface->alloc({width, height}, core::texture_format::RGB);
+		surface->alloc({width, height}, alpha ? core::pixel_format::bgra8 : core::pixel_format::bgrx8);
 		for (int y = 0; y < height; ++y)
 		{
 			auto* const row = reinterpret_cast<core::color32*>(surface->pixels_line(y));
-			for (int x = 0; x < width; ++x) row[x] = core::abgr(pixels[static_cast<size_t>(y) * width + x], 0);
+			for (int x = 0; x < width; ++x)
+			{
+				const auto pixel = pixels[static_cast<size_t>(y) * width + x];
+				row[x] = core::abgr(pixel, alpha ? core::get_a(pixel) : 0);
+			}
 		}
 		return surface;
 	}
 
 	void layout_content(render::measure_context& mc, core::recti bounds);
 	void paint_dashboard(render::draw_context& draw, core::sizei extent);
+	void draw_heading(render::draw_context& draw, const dashboard_rect& panel, std::string_view text);
+	void draw_swatch(render::draw_context& draw, core::recti square, core::color32 color, bool hollow) const;
 	void draw_graph(render::draw_context& draw, const dashboard_rect& panel);
 	void draw_pie(render::draw_context& draw, const dashboard_rect& panel);
 	void draw_pie_bitmap(render::draw_context& draw, const dashboard_rect& rect, const float* segments,
@@ -416,6 +473,39 @@ inline void main_frame::focus_changed(const bool has_focus, const ui::control_pt
 	if (_window) _window->invalidate();
 }
 
+inline std::string main_frame::agent_view(core::json::writer& json) const
+{
+	const auto& today = _daily.today();
+	const int interval = _delay_control.value();
+	const int next_break = _usage.get_minutes_until_warning(interval);
+	json.integer("break_interval_minutes", interval);
+	json.boolean("activity_known", _activity_known);
+	if (!_notice.empty()) json.text("notice", _notice);
+	json.key("status")
+		.object()
+		.integer("score", today.score)
+		.integer("active_minutes", today.active_minutes)
+		.integer("next_break_minutes", next_break)
+		.integer("breaks", today.break_count)
+		.integer("longest_stretch_minutes", today.longest_stretch)
+		.integer("micro_pauses", today.micro_pauses)
+		.end_object();
+	auto text = std::format("Score {}: active {}h {}m today, next break in {}m, {} breaks, longest stretch {}m, {} "
+	                        "micro-pauses. Break interval {} minutes.",
+	                        today.score, today.active_minutes / 60, today.active_minutes % 60, next_break,
+	                        today.break_count, today.longest_stretch, today.micro_pauses, interval);
+	if (!_activity_known) text += std::format("\n{}.", ActivityUnknownNotice);
+	if (!_notice.empty()) text += "\n" + _notice;
+	return text;
+}
+
+inline bool main_frame::agent_describe(const ui::element_ptr& e, ui::agent_element& description) const
+{
+	if (!e || (e != _slider && e != _edit)) return false;
+	description.label = "Break interval";
+	return true;
+}
+
 inline void main_frame::flush()
 {
 	if (!_usage.flush()) report_persistence_error("usage", _usage.last_storage_error());
@@ -438,20 +528,29 @@ inline void main_frame::on_timer()
 	}
 	_session.poll();
 	const auto input = _input.sample();
-	const bool locked = _session.is_locked();
-	const auto events = _usage.step(locked ? 0 : input.mouse, locked ? 0 : input.keyboard);
-	++_last_balloon_ticks;
-	_daily.record_tick({.keyboard = !locked && input.keyboard > 0,
-	                    .mouse = !locked && input.mouse > 0,
-	                    .locked = locked,
-	                    .stretch_minutes = _usage.get_last_break_minutes(),
-	                    .break_interval = _delay_control.value()});
-	if (events.break_completed) _daily.record_break();
-	if (events.micro_pause) _daily.record_micro_pause();
+	// Activity the system does not report is neither use nor rest: nothing is recorded and no reminder is due.
+	_activity_known = input.known;
+	if (input.known)
+	{
+		const bool locked = _session.is_locked();
+		const auto events = _usage.step(locked ? 0 : input.mouse, locked ? 0 : input.keyboard);
+		++_last_balloon_ticks;
+		_daily.record_tick({.keyboard = !locked && input.keyboard > 0,
+		                    .mouse = !locked && input.mouse > 0,
+		                    .locked = locked,
+		                    .stretch_minutes = _usage.get_last_break_minutes(),
+		                    .break_interval = _delay_control.value()});
+		if (events.break_completed)
+		{
+			_daily.record_break();
+			_notice.clear();
+		}
+		if (events.micro_pause) _daily.record_micro_pause();
+	}
 
 	const int delay = _delay_control.value();
 	const int last_break = _usage.get_last_break_minutes();
-	if (_last_balloon_ticks / TimerGap > 3 && _usage.is_active())
+	if (input.known && _last_balloon_ticks / TimerGap > 3 && _usage.is_active())
 	{
 		switch (choose_reminder(true, last_break, delay, _usage.should_show_eye_reminder()))
 		{
@@ -462,9 +561,17 @@ inline void main_frame::on_timer()
 	}
 	_tray.update_urgency(urgency_level(last_break, delay));
 	const int overdue = last_break - delay;
-	_tray.update_tooltip(
-		overdue > 0 ? std::format("ergo-active - Break overdue by {}m | Score: {}", overdue, _daily.today().score)
-					: std::format("ergo-active - Next break in {}m | Score: {}", -overdue, _daily.today().score));
+	const auto status = !_activity_known ? std::string("ergo-active")
+	                    : overdue > 0    ? std::format("ergo-active - Break overdue by {}m | Score: {}", overdue,
+	                                                   _daily.today().score)
+	                                     : std::format("ergo-active - Next break in {}m | Score: {}", -overdue,
+	                                                   _daily.today().score);
+	_tray.update_tooltip(status);
+	if (!_tray_installed && _window && status != _title)
+	{
+		_title = status;
+		_window->title(_title);
+	}
 	if (++_ticks_since_flush >= FlushIntervalTicks)
 	{
 		_ticks_since_flush = 0;
@@ -481,19 +588,41 @@ inline void main_frame::paint_dashboard(render::draw_context& draw, const core::
 	const int content_width = std::max(0, bounds.width() - margin * 2);
 	const int title_height = scale(_dpi, 48.0);
 	const int title_bottom = margin + title_height;
-	const auto body_font = font(16);
-	const auto small_font = font(9);
-	const auto label_font = font(13);
+	const auto title_font = font(TitleTextSize, SemiBold);
+	const auto score_font = font(ScoreTextSize, SemiBold);
+	const auto value_font = font(ValueTextSize, SemiBold);
+	const auto label_font = font(LabelTextSize);
+	const auto caption_font = font(CaptionTextSize);
 
-	draw_text_box(draw, "ergo-active", font(28), {margin, 0, margin + content_width, title_bottom}, AccentColor,
-	              BackgroundColor, false, false, true);
+	draw_text_box(draw, "ergo-active", title_font, {margin, 0, margin + content_width, title_bottom}, AccentColor,
+	              false, false, true);
 	const auto& today = _daily.today();
 	const core::color32 score_color = today.score < 50 ? RedColor : today.score < 75 ? YellowColor : GreenColor;
-	draw_text_box(draw, std::format("Score: {}", today.score), label_font,
-	              {margin, 0, margin + content_width, title_bottom}, score_color, BackgroundColor, false, true, true);
+	const auto score = std::format("Score: {}", today.score);
+	draw_text_box(draw, score, score_font, {margin, 0, margin + content_width, title_bottom}, score_color, false, true,
+	              true);
+
+	// Between the title and the score, what a tray would have shown: the last reminder, or that there is no
+	// activity to show.
+	const std::string_view notice = _activity_known ? std::string_view(_notice) : ActivityUnknownNotice;
+	if (!notice.empty())
+	{
+		const int unbounded = std::numeric_limits<int>::max();
+		const auto title_extent = draw.measure_text("ergo-active", title_font, render::text_style::single_line,
+		                                            unbounded);
+		const auto score_extent = draw.measure_text(score, score_font, render::text_style::single_line, unbounded);
+		const int gap = scale(_dpi, 16.0);
+		const dashboard_rect area{margin + title_extent.cx + gap, 0, margin + content_width - score_extent.cx - gap,
+		                          title_bottom};
+		if (area.width() > 0)
+		{
+			render::scoped_clip clip(draw, to_platform_rect(area));
+			draw_text_box(draw, notice, font(NoticeTextSize), area, YellowColor, true, false, true);
+		}
+	}
 
 	const int cards_y = title_bottom + scale(_dpi, 6.0);
-	const int card_height = scale(_dpi, 56.0);
+	const int card_height = scale(_dpi, 64.0);
 	const int card_gap = scale(_dpi, 6.0);
 	const int card_width = std::max(1, (content_width - card_gap * 3) / 4);
 	// clang-format off
@@ -513,15 +642,15 @@ inline void main_frame::paint_dashboard(render::draw_context& draw, const core::
 	{
 		const dashboard_rect card = {margin + i * (card_width + card_gap), cards_y,
 		                             margin + i * (card_width + card_gap) + card_width, cards_y + card_height};
+		const int inset = scale(_dpi, 8.0);
+		const int label_bottom = card.top + scale(_dpi, 24.0);
 		fill_rounded(draw, card, SurfaceColor, scale(_dpi, 6.0));
-		draw_text_box(draw, card_labels[i], small_font,
-		              {card.left + scale(_dpi, 8.0), card.top, card.right - scale(_dpi, 8.0),
-		               card.top + card.height() / 2},
-		              DimTextColor, SurfaceColor, true, false, true);
-		draw_text_box(draw, cards[i].first, body_font,
-		              {card.left + scale(_dpi, 8.0), card.top + card.height() / 2, card.right - scale(_dpi, 8.0),
-		               card.bottom - scale(_dpi, 6.0)},
-		              cards[i].second, SurfaceColor, true, false, true);
+		draw_text_box(draw, card_labels[i], caption_font,
+		              {card.left + inset, card.top + scale(_dpi, 4.0), card.right - inset, label_bottom}, DimTextColor,
+		              true, false, true);
+		draw_text_box(draw, cards[i].first, value_font,
+		              {card.left + inset, label_bottom, card.right - inset, card.bottom - scale(_dpi, 6.0)},
+		              cards[i].second, true, false, true);
 	}
 
 	const int content_top = cards_y + card_height + scale(_dpi, 8.0);
@@ -539,63 +668,124 @@ inline void main_frame::paint_dashboard(render::draw_context& draw, const core::
 
 	const dashboard_rect slider = _layout.slider;
 	const dashboard_rect edit = _layout.edit;
-	draw_text_box(draw, "Break interval (min):", small_font,
+	draw_text_box(draw, "Break interval (min):", label_font,
 	              {margin, slider.top, static_cast<int>(_layout.label_width) + margin, slider.bottom}, DimTextColor,
-	              BackgroundColor, false, false, true);
+	              false, false, true);
 	const auto micro = std::format("{} micro-pause{}", today.micro_pauses, today.micro_pauses == 1 ? "" : "s");
-	draw_text_box(draw, micro, small_font,
+	draw_text_box(draw, micro, label_font,
 	              {edit.right + scale(_dpi, 12.0), slider.top, edit.right + scale(_dpi, 150.0), slider.bottom},
-	              DimTextColor, BackgroundColor, false, false, true);
-	draw_text_box(draw, "ergo-active - break reminder", small_font,
+	              DimTextColor, false, false, true);
+	draw_text_box(draw, "ergo-active - break reminder", caption_font,
 	              {margin, static_cast<int>(_layout.bar_y), margin + content_width,
 	               static_cast<int>(_layout.bar_y + _layout.bar_height)},
-	              blend(DimTextColor, BackgroundColor, 0.3f), BackgroundColor, false, true, true);
+	              blend(DimTextColor, BackgroundColor, 0.3f), false, true, true);
+}
+
+// A panel's heading, at its top left.
+inline void main_frame::draw_heading(render::draw_context& draw, const dashboard_rect& panel, std::string_view text)
+{
+	const int pad = scale(_dpi, 8.0);
+	draw_text_box(draw, text, font(CaptionTextSize, SemiBold),
+	              {panel.left + pad, panel.top + pad, panel.right - pad, panel.top + pad + scale(_dpi, 18.0)},
+	              DimTextColor, false, false, true);
+}
+
+// A legend's coloured square: hollow for what is not there.
+inline void main_frame::draw_swatch(render::draw_context& draw, const core::recti square, const core::color32 color,
+                                    const bool hollow) const
+{
+	if (!hollow)
+	{
+		draw.draw_rect(square, core::color(color));
+		return;
+	}
+	const int line = std::max(1, scale(_dpi, 1.0));
+	const auto edge = core::color(blend(DimTextColor, SurfaceColor, 0.4f));
+	draw.draw_rect({square.left, square.top, square.right, square.top + line}, edge);
+	draw.draw_rect({square.left, square.bottom - line, square.right, square.bottom}, edge);
+	draw.draw_rect({square.left, square.top, square.left + line, square.bottom}, edge);
+	draw.draw_rect({square.right - line, square.top, square.right, square.bottom}, edge);
 }
 
 inline void main_frame::draw_graph(render::draw_context& draw, const dashboard_rect& panel)
 {
-	const dashboard_rect rect{panel.left + scale(_dpi, 4.0), panel.top + scale(_dpi, 4.0),
-	                          panel.right - scale(_dpi, 4.0), panel.bottom - scale(_dpi, 4.0)};
+	const int pad = scale(_dpi, 8.0);
+	const int heading = scale(_dpi, 18.0);
+	const int axis = scale(_dpi, 16.0);
+	const auto caption_font = font(CaptionTextSize);
+	draw_heading(draw, panel, "Last 4 hours");
+
+	// The legend, right-aligned on the heading's line.
+	const std::pair<std::string_view, core::color32> legend[] = {{"Keyboard", AccentColor},
+	                                                             {"Mouse", ChartMouseColor},
+	                                                             {"Break", BreakBandColor}};
+	const int swatch = scale(_dpi, 8.0);
+	int legend_x = panel.right - pad;
+	for (auto entry = std::rbegin(legend); entry != std::rend(legend); ++entry)
+	{
+		const int text_width = draw.measure_text(entry->first, caption_font, render::text_style::single_line,
+		                                         std::numeric_limits<int>::max())
+		                           .cx;
+		legend_x -= text_width;
+		draw_text_box(draw, entry->first, caption_font,
+		              {legend_x, panel.top + pad, legend_x + text_width, panel.top + pad + heading}, DimTextColor,
+		              false, false, true);
+		legend_x -= swatch + scale(_dpi, 4.0);
+		const int swatch_y = panel.top + pad + (heading - swatch) / 2;
+		draw_swatch(draw, {legend_x, swatch_y, legend_x + swatch, swatch_y + swatch}, entry->second, false);
+		legend_x -= scale(_dpi, 12.0);
+	}
+
+	const dashboard_rect rect{panel.left + pad, panel.top + pad + heading + scale(_dpi, 4.0), panel.right - pad,
+	                          panel.bottom - pad - axis};
 	const int width = rect.width();
 	const int height = rect.height();
-	const int n_width = std::min(width, usage_data::MaxUses);
-	if (width <= 0 || height <= 0 || n_width <= 0) return;
+	if (width <= 0 || height <= 0) return;
 
-	const int smooth_radius = std::clamp(n_width / 80, 3, 12);
-	std::vector<float> mouse(n_width), keyboard(n_width), breaks(n_width);
-	std::vector<float> temp_mouse(n_width), temp_keyboard(n_width);
+	// The plot holds the whole window usage_data keeps - its four hours - however wide it is: each column is the mean
+	// of the ticks it covers, the newest on the right, smoothed by two passes of a box filter.
+	constexpr int ticks = usage_data::MaxUses;
 	const auto* uses = _usage.get_uses();
 	const auto* markers = _usage.get_break_markers();
-	for (int i = 0; i < n_width; ++i)
+	std::vector<float> column_mouse(width), column_keyboard(width), column_breaks(width);
+	for (int i = 0; i < width; ++i)
 	{
-		float sum_mouse = 0.0f, sum_keyboard = 0.0f;
-		int count = 0;
-		for (int j = std::max(0, i - smooth_radius); j <= std::min(n_width - 1, i + smooth_radius); ++j)
-		{
-			sum_mouse += static_cast<float>(uses[j].mouse);
-			sum_keyboard += static_cast<float>(uses[j].keyboard);
-			++count;
-		}
-		temp_mouse[i] = sum_mouse / count;
-		temp_keyboard[i] = sum_keyboard / count;
-	}
-	float max_value = 0.001f;
-	for (int i = 0; i < n_width; ++i)
-	{
+		const int first = static_cast<int>(static_cast<int64_t>(i) * ticks / width);
+		const int last = std::max(first + 1, static_cast<int>(static_cast<int64_t>(i + 1) * ticks / width));
 		float sum_mouse = 0.0f, sum_keyboard = 0.0f, sum_break = 0.0f;
-		int count = 0;
-		for (int j = std::max(0, i - smooth_radius); j <= std::min(n_width - 1, i + smooth_radius); ++j)
+		for (int tick = first; tick < last; ++tick)
 		{
-			sum_mouse += temp_mouse[j];
-			sum_keyboard += temp_keyboard[j];
-			sum_break += static_cast<float>(markers[j]);
-			++count;
+			sum_mouse += static_cast<float>(uses[tick].mouse);
+			sum_keyboard += static_cast<float>(uses[tick].keyboard);
+			sum_break += static_cast<float>(markers[tick]);
 		}
-		mouse[i] = sum_mouse / count;
-		keyboard[i] = sum_keyboard / count;
-		breaks[i] = sum_break / count;
-		max_value = std::max(max_value, mouse[i] + keyboard[i]);
+		const auto count = static_cast<float>(last - first);
+		column_mouse[i] = sum_mouse / count;
+		column_keyboard[i] = sum_keyboard / count;
+		column_breaks[i] = sum_break / count;
 	}
+	const int smooth_radius = std::clamp(width / 80, 3, 12);
+	const auto smooth = [width, smooth_radius](const std::vector<float>& values)
+	{
+		std::vector<float> result(values.size());
+		for (int i = 0; i < width; ++i)
+		{
+			float sum = 0.0f;
+			int count = 0;
+			for (int j = std::max(0, i - smooth_radius); j <= std::min(width - 1, i + smooth_radius); ++j)
+			{
+				sum += values[j];
+				++count;
+			}
+			result[i] = sum / static_cast<float>(count);
+		}
+		return result;
+	};
+	const auto mouse = smooth(smooth(column_mouse));
+	const auto keyboard = smooth(smooth(column_keyboard));
+	const auto breaks = smooth(column_breaks);
+	float max_value = 0.001f;
+	for (int i = 0; i < width; ++i) max_value = std::max(max_value, mouse[i] + keyboard[i]);
 
 	std::vector<core::color32> pixels(static_cast<size_t>(width) * height, BackgroundColor);
 	const auto grid = blend(BackgroundColor, TextColor, 0.08f);
@@ -605,12 +795,12 @@ inline void main_frame::draw_graph(render::draw_context& draw, const dashboard_r
 		if (y >= 0 && y < height) std::fill_n(pixels.data() + static_cast<size_t>(y) * width, width, grid);
 	}
 	const core::color32 outline = blend(AccentColor, TextColor, 0.3f);
-	for (int i = 0; i < n_width; ++i)
+	for (int i = 0; i < width; ++i)
 	{
 		const int x = width - 1 - i;
 		if (breaks[i] > 0.01f)
 		{
-			const auto band = core::lerp(BackgroundColor, GreenColor, breaks[i] * 0.25f);
+			const auto band = core::lerp(BackgroundColor, BreakBandColor, std::min(1.0f, breaks[i]));
 			for (int y = 0; y < height; ++y) pixels[static_cast<size_t>(y) * width + x] = band;
 		}
 		const float mouse_value = mouse[i];
@@ -630,24 +820,31 @@ inline void main_frame::draw_graph(render::draw_context& draw, const dashboard_r
 	if (const auto surface = make_surface(width, height, pixels))
 		render::draw_surface(draw, surface, to_platform_rect(rect));
 
-	const auto axis_font = font(9);
+	// How long ago each column was, under the plot, with a tick at each mark.
+	const auto axis_color = blend(TextColor, SurfaceColor, 0.5f);
 	for (const int minutes : {30, 60, 120, 180})
 	{
-		const int tick = minutes * usage_data::TimerGap;
-		if (tick >= n_width) continue;
-		const int x = rect.right - tick;
+		const int x = rect.right -
+		              static_cast<int>(static_cast<int64_t>(minutes) * usage_data::TimerGap * width / ticks);
 		const std::string label = minutes >= 60 && minutes % 60 == 0 ? std::format("{}h", minutes / 60)
 		                                                             : std::format("{}m", minutes);
-		draw_text_box(draw, label, axis_font,
-		              {x - scale(_dpi, 12.0), rect.bottom - scale(_dpi, 18.0), x + scale(_dpi, 12.0), rect.bottom},
-		              blend(TextColor, BackgroundColor, 0.5f), BackgroundColor, true, false, false);
+		draw.draw_rect({x, rect.bottom, x + std::max(1, scale(_dpi, 1.0)), rect.bottom + scale(_dpi, 3.0)},
+		               core::color(axis_color));
+		draw_text_box(draw, label, caption_font,
+		              {x - scale(_dpi, 20.0), rect.bottom + scale(_dpi, 2.0), x + scale(_dpi, 20.0),
+		               rect.bottom + axis},
+		              axis_color, true, false, true);
 	}
 }
 
 inline void main_frame::draw_pie(render::draw_context& draw, const dashboard_rect& panel)
 {
 	const int pad = scale(_dpi, 8.0);
-	const int size = std::min(panel.width() - pad * 2, panel.height() - pad * 2 - scale(_dpi, 70.0));
+	const int heading = scale(_dpi, 18.0);
+	const int row_height = scale(_dpi, 18.0);
+	const int legend_height = scale(_dpi, 6.0) + 5 * row_height;
+	draw_heading(draw, panel, "Today");
+	const int size = std::min(panel.width() - pad * 2, panel.height() - pad * 2 - heading - legend_height);
 	if (size <= scale(_dpi, 20.0)) return;
 	const auto& today = _daily.today();
 	const float segments[] = {
@@ -660,24 +857,26 @@ inline void main_frame::draw_pie(render::draw_context& draw, const dashboard_rec
 	};
 	const core::color32 colors[] = {AccentColor, ChartMouseColor, GreenColor, YellowColor, PieOffColor};
 	const int x = panel.left + (panel.width() - size) / 2;
-	const int y = panel.top + pad;
+	const int y = panel.top + pad + heading;
 	draw_pie_bitmap(draw, {x, y, x + size, y + size}, segments, colors, 5);
 
-	const auto legend_font = font(9);
-	const std::string_view labels[] = {"Keyboard", "Mouse", "Machine On", "Locked", "Off"};
+	// The legend lines up with the pie's left edge.
+	const auto legend_font = font(CaptionTextSize);
+	const std::string_view labels[] = {"Keyboard", "Mouse", "Idle", "Locked", "Off"};
 	float total = 0.0f;
 	for (const float segment : segments) total += segment;
-	const int row_height = scale(_dpi, 12.0);
+	const int swatch = scale(_dpi, 8.0);
+	const int legend_left = x;
 	for (int i = 0; i < 5; ++i)
 	{
 		const int percent = total > 0.0f ? static_cast<int>(segments[i] / total * 100.0f + 0.5f) : 0;
 		const int row_y = y + size + scale(_dpi, 6.0) + i * row_height;
-		draw.draw_rect({panel.left + pad, row_y + scale(_dpi, 3.0), panel.left + pad + scale(_dpi, 6.0),
-		                row_y + scale(_dpi, 9.0)},
-		               core::color(colors[i]));
+		const int swatch_y = row_y + (row_height - swatch) / 2;
+		// Off is nothing drawn, so its square is hollow.
+		draw_swatch(draw, {legend_left, swatch_y, legend_left + swatch, swatch_y + swatch}, colors[i], i == 4);
 		draw_text_box(draw, std::format("{} {}%", labels[i], percent), legend_font,
-		              {panel.left + pad + scale(_dpi, 10.0), row_y, panel.right - pad, row_y + row_height},
-		              DimTextColor, SurfaceColor, false, false, true);
+		              {legend_left + swatch + scale(_dpi, 6.0), row_y, panel.right - pad, row_y + row_height},
+		              DimTextColor, false, false, true);
 	}
 }
 
@@ -702,10 +901,8 @@ inline void main_frame::draw_pie_bitmap(render::draw_context& draw, const dashbo
 		for (int j = 0; j < slots && slot < 64; ++j) ring[slot++] = colors[i];
 	}
 	if (slot > 0)
-		while (slot < 64) ring[slot] = ring[slot++ - 1];
+		for (; slot < 64; ++slot) ring[slot] = ring[slot - 1];
 
-	const core::color32 background = SurfaceColor;
-	const core::color32 center = SurfaceColor;
 	const int outer_r1 = (radius - 1) * (radius - 1);
 	const int outer_r2 = radius * radius;
 	const int outer_diff = std::max(1, outer_r2 - outer_r1);
@@ -719,7 +916,8 @@ inline void main_frame::draw_pie_bitmap(render::draw_context& draw, const dashbo
 		{4.0f / 64, 12.0f / 64, 2.0f / 64, 10.0f / 64},
 		{16.0f / 64, 8.0f / 64, 14.0f / 64, 6.0f / 64},
 	};
-	std::vector<core::color32> pixels(static_cast<size_t>(width) * height, background);
+	// Clear but for the ring, so the hole and the corners show the panel under it.
+	std::vector<core::color32> pixels(static_cast<size_t>(width) * height, core::rgba(0, 0, 0, 0));
 	for (int y = 0; y < height; ++y)
 	{
 		const int dy = y - cy;
@@ -727,40 +925,33 @@ inline void main_frame::draw_pie_bitmap(render::draw_context& draw, const dashbo
 		{
 			const int dx = x - cx;
 			const int distance = dx * dx + dy * dy;
-			core::color32 color = background;
-			if (distance < inner_r1) color = center;
-			else if (distance < outer_r2)
-			{
-				const double index1 = (std::numbers::pi +
-				                       std::atan2(static_cast<double>(dy), static_cast<double>(dx))) /
-				                      std::numbers::pi * 32.0;
-				const double index2 = (std::numbers::pi +
-				                       std::atan2(static_cast<double>(dy + 1), static_cast<double>(dx + 1))) /
-				                      std::numbers::pi * 32.0;
-				const core::color32 c1 = ring[static_cast<int>(index1) % 64];
-				const core::color32 c2 = ring[static_cast<int>(index2) % 64];
-				color = c1 == c2 ? c1
-				                 : pixel_lerp(c1, c2,
-				                              static_cast<int>(std::clamp(std::abs(index2 - index1), 0.0, 1.0) * 255));
-				if (distance > outer_r1)
-					color = pixel_lerp(color, background,
-					                   static_cast<int>(
-										   std::clamp(static_cast<float>(distance - outer_r1) / outer_diff * 255.0f,
-					                                  0.0f, 255.0f)));
-				else if (distance < inner_r2)
-					color = pixel_lerp(center, color,
-					                   static_cast<int>(
-										   std::clamp(static_cast<float>(distance - inner_r1) / inner_diff * 255.0f,
-					                                  0.0f, 255.0f)));
-			}
+			if (distance < inner_r1 || distance >= outer_r2) continue;
+			const double index1 = (std::numbers::pi + std::atan2(static_cast<double>(dy), static_cast<double>(dx))) /
+			                      std::numbers::pi * 32.0;
+			const double index2 = (std::numbers::pi +
+			                       std::atan2(static_cast<double>(dy + 1), static_cast<double>(dx + 1))) /
+			                      std::numbers::pi * 32.0;
+			const core::color32 c1 = ring[static_cast<int>(index1) % 64];
+			const core::color32 c2 = ring[static_cast<int>(index2) % 64];
+			core::color32 color = c1 == c2 ? c1
+			                               : pixel_lerp(c1, c2,
+			                                            static_cast<int>(
+															std::clamp(std::abs(index2 - index1), 0.0, 1.0) * 255));
+			// The ring is lit towards its rim.
 			const float d = (static_cast<float>(distance) / outer_r2 + dither[x % 4][y % 4]) * 0.25f;
 			const int lighten = static_cast<int>(d * 40.0f);
 			color = core::rgba(std::min(255, static_cast<int>(core::get_r(color)) + lighten),
 			                   std::min(255, static_cast<int>(core::get_g(color)) + lighten),
 			                   std::min(255, static_cast<int>(core::get_b(color)) + lighten));
-			pixels[static_cast<size_t>(y) * width + x] = color;
+			// Its edges fade into what is under it.
+			float coverage = 1.0f;
+			if (distance > outer_r1) coverage = 1.0f - static_cast<float>(distance - outer_r1) / outer_diff;
+			else if (distance < inner_r2) coverage = static_cast<float>(distance - inner_r1) / inner_diff;
+			const auto alpha = static_cast<uint32_t>(std::clamp(coverage, 0.0f, 1.0f) * 255.0f + 0.5f);
+			pixels[static_cast<size_t>(y) * width + x] = core::rgba(core::get_r(color), core::get_g(color),
+			                                                        core::get_b(color), alpha);
 		}
 	}
-	if (const auto surface = make_surface(width, height, pixels))
+	if (const auto surface = make_surface(width, height, pixels, true))
 		render::draw_surface(draw, surface, to_platform_rect(rect));
 }

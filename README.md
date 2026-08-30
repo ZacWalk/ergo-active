@@ -2,68 +2,99 @@
 
 [![Build](https://github.com/ZacWalk/ergo-active/actions/workflows/build.yml/badge.svg)](https://github.com/ZacWalk/ergo-active/actions/workflows/build.yml)
 
-ergo-active is a small Windows x64 break reminder. It monitors keyboard and
-mouse activity, keeps a rolling activity window, runs from the system tray, and
-reminds you to take regular breaks.
+A small break reminder for Windows x64 and Linux: it watches keyboard and mouse
+activity, keeps the last four hours of it, sits in the Windows tray, and reminds
+you to take regular breaks.
 
-![ergo-active dashboard](screen-shot.png)
+![ergo-active dashboard: today's score and figures, the day as a pie, and the last four hours of keyboard, mouse and breaks](screen-shot.png)
 
 ## Features
 
-- **Activity monitoring** — samples `GetLastInputInfo` every ten seconds
-  without hooks or drivers. A locked session counts as time away.
-- **Break reminders** — configurable 20–120 minute interval, green/yellow/red
-  tray urgency, rotating posture tips and the 20-20-20 eye rule. Overdue break
-  warnings always win over the eye reminder.
-- **Dashboard** — dark stat cards, a four-hour keyboard/mouse/break activity
-  graph, a daily usage pie chart, and a DPI-aware slider and numeric editor for
-  the break interval.
-- **Daily history** — up to 30 days in
-  `%APPDATA%\ergo-active\history.csv`; the rolling window survives restarts in
-  `%APPDATA%\ergo-active\usage.dat`. Time the app was closed or the machine
-  slept counts as time away.
-- **System tray** — urgency icons, a live tooltip, balloon tips, a context menu
-  that also opens from the keyboard, and recovery when Explorer restarts.
-  Starting a second copy shows the running dashboard instead.
-- **Failure reporting** — a history, usage or tray update that fails is logged,
-  not silently discarded.
+- **Activity monitoring** — the time since the last input, sampled every ten
+  seconds without hooks or drivers: `GetLastInputInfo` on Windows, and on X11 the
+  MIT-SCREEN-SAVER extension through libX11 and libXss, loaded when present. A
+  locked session or a running screen saver counts as time away; a program that
+  keeps the screen saver off, as an SDL game does, reads as activity. Wayland
+  reports no other program's input, so there the dashboard says activity is
+  unknown and records neither use nor breaks.
+- **Break reminders** — a 20–120 minute interval, green, amber and red tray
+  urgency, rotating posture tips and the 20-20-20 eye rule; an overdue break
+  always wins over the eye reminder.
+- **Dashboard** — today's score, active time, next break, breaks and longest
+  stretch; today's keyboard, mouse, idle and locked time as a pie; the last four
+  hours of keyboard, mouse and breaks as a graph; and a slider and box for the
+  break interval.
+- **History** — 30 days in `history.csv` and the four-hour window in
+  `usage.dat`, in `%APPDATA%\ergo-active` (`$XDG_CONFIG_HOME/ergo-active`,
+  `~/.config/ergo-active`, on Linux), or the folder `-data:<folder>` names. Time
+  the app was closed or the machine slept counts as time away. A write that fails
+  is logged, not dropped.
+- **System tray** (Windows) — urgency icons, a live tooltip, balloon tips, a
+  context menu that also opens from the keyboard, and recovery when Explorer
+  restarts. Closing the window asks whether to hide it there or exit, and starting
+  a second copy shows the running one. Linux has no tray: closing exits, and the
+  window and its title carry the status and reminders.
+- **Agent mode** — `ergo-active-64 -mcp` serves the dashboard, out of sight, to
+  an agent or a test over MCP
+  ([libdesktop's agent mode](https://github.com/ZacWalk/libdesktop/blob/main/docs/agent.md)).
+  A session reads the history and samples activity, but takes no instance lock,
+  saves nothing and shows no tray icon, so it runs beside your reminder.
 
 ## Building
 
-Requires Windows x64 and Visual Studio with the Desktop C++ workload. The
-vendored [dd](https://github.com/ZacWalk/dd) runtime locates Visual Studio,
-CMake and Ninja.
+### Windows
+
+Visual Studio with the Desktop C++ workload; the vendored
+[dd](https://github.com/ZacWalk/dd) finds it, CMake and Ninja.
 
 ```powershell
 .\dd.ps1 build                    # Debug and Release
-.\dd.ps1 test --label ergo-active # headless tests only
-.\dd.ps1 test --label headless    # the same no-visible-UI gate, with console check counts
+.\dd.ps1 test --label ergo-active # headless tests (--label headless: the same)
 ```
 
-The executable is `exe\ergo-active-64.exe` (Debug adds `d`). It links
-[libdesktop](https://github.com/ZacWalk/libdesktop) at its pinned revision, or
-a sibling `..\libdesktop` checkout when one exists.
+`exe\ergo-active-64.exe` (Debug adds `d`) links
+[libdesktop](https://github.com/ZacWalk/libdesktop) at the revision pinned in
+`cmake\dd-dependencies.json`, or a sibling `..\libdesktop` checkout. The tests
+cover the rolling window, history and failure reporting, the dashboard's layout,
+rendering, input and reminder policy, the embedded PerMonitorV2 manifest and the
+agent session, and print their check counts; none opens a window, and
+`ctest --preset debug -L headless -V --no-tests=error` reruns them without
+building (`release` for Release). Do not run an unfiltered `.\dd.ps1 test`
+unattended: it starts the app, which signals your running reminder to show itself.
 
-The labelled tests cover the rolling window, history persistence and failure
-reporting, the dashboard's layout, rendering, input, flushing and reminder
-policy, and the embedded PerMonitorV2 manifest, without opening a window. An
-unfiltered `.\dd.ps1 test` also starts the app to check that its window
-appears. Do not use that unfiltered command for unattended verification: a
-second instance can signal the user's running reminder to show itself.
+### Linux
 
-Both labels expose passing output and the behavioural suites' real check
-counts. After building, `ctest --preset debug -L headless -V --no-tests=error`
-reruns without rebuilding; use `release` for Release. Neither labelled gate
-launches the reminder.
+x64 with GCC 13 or later, CMake 3.21 or later and Ninja, and the packages
+libdesktop's Linux backend builds against ([its platform
+documentation](https://github.com/ZacWalk/libdesktop/blob/main/docs/platform.md#using-it));
+with the libX11 and libXss headers the X11 activity source is built in. dd builds
+no GUI application on Linux, so CMake's presets do:
+
+```sh
+cmake --preset linux-debug                     # linux-release for Release, at -O3
+cmake --build --preset linux-debug
+ctest --preset linux-debug -L ergo-active
+./build/linux-debug/ergo-active-64d            # ergo-active-64 in Release
+```
+
+The executable stays in the build tree. The label adds `ergo_active_offscreen`:
+the dashboard on SDL's offscreen driver for three seconds, with runtime, settings
+and data folders of its own, so it neither shows nor meets a running reminder,
+then SIGTERM, which must end it cleanly; the agent test uses the same folders.
+Under WSL, build from the Linux file system: configure with
+`-B ~/.cache/ergo-active/linux-debug`, then use `cmake --build` and
+`ctest --test-dir` on that directory. X11 shows `src/res/app-icon.bmp` as the
+window's icon; Wayland takes it from a desktop launcher, which ergo-active does
+not install.
 
 ### Icons
 
-`python tools\generate_icon.py` regenerates the running-figure icon in
-`src\res\ergo-active.ico`, in nine desktop sizes. Add `--check` to verify
-without writing, or `--output tmp\icon-128.png --size 128` for another size.
-`--variant tray-green` (also `tray-amber` and `tray-red`) with `--output` exports
-the check-and-disc tray motif; the live tray keeps its urgency and recovery policy.
-Only Python 3.9+'s standard library and the vendored `tools\iconlib.py` are needed.
+`python tools\generate_icon.py` regenerates `src\res\ergo-active.ico` (nine
+sizes) and `src\res\app-icon.bmp`, Linux's 128-pixel window icon; `--check`
+verifies without writing, `--output tmp\icon-128.png --size 128` exports another
+size, and `--variant tray-green` (`tray-amber`, `tray-red`) with `--output` the
+tray's check-and-disc motif. It needs only Python 3.9+ and the vendored
+`tools\iconlib.py`.
 
 ## License
 
