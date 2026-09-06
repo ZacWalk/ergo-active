@@ -30,7 +30,10 @@ def tray(canvas: Canvas, level: int) -> None:
 
 
 if __name__ == "__main__":
-    raise SystemExit(generate(draw, ROOT / "src/res/ergo-active.ico", {ROOT / "src/res/app-icon.bmp": 128}, variants={
+    raise SystemExit(generate(draw, ROOT / "src/res/ergo-active.ico", {
+        ROOT / "src/res/app-icon.bmp": 128,
+        ROOT / "src/res/app-icon.icns": 512,
+    }, variants={
         "tray-green": lambda canvas: tray(canvas, 0),
         "tray-amber": lambda canvas: tray(canvas, 1),
         "tray-red": lambda canvas: tray(canvas, 2),

@@ -8,10 +8,10 @@
 
 namespace
 {
-	class memory_store final : public activity_store
+	class memory_store final
 	{
 	public:
-		activity_store_read_result read_text(const std::string_view name, std::string& value) const override
+		activity_store_read_result read_text(const std::string_view name, std::string& value) const
 		{
 			if (fail_reads) return {false, false, "test read failure"};
 			const auto found = text.find(std::string(name));
@@ -20,15 +20,14 @@ namespace
 			return {};
 		}
 
-		activity_store_result write_text_atomic(const std::string_view name,
-		                                        const std::string_view value) const override
+		activity_store_result write_text_atomic(const std::string_view name, const std::string_view value) const
 		{
 			if (fail_writes) return {false, "test publication failure"};
 			text[std::string(name)] = std::string(value);
 			return {};
 		}
 
-		activity_store_read_result read_binary(const std::string_view name, std::vector<uint8_t>& value) const override
+		activity_store_read_result read_binary(const std::string_view name, std::vector<uint8_t>& value) const
 		{
 			if (fail_reads) return {false, false, "test read failure"};
 			const auto found = binary.find(std::string(name));
@@ -38,14 +37,14 @@ namespace
 		}
 
 		activity_store_result write_binary_atomic(const std::string_view name,
-		                                          const std::span<const uint8_t> value) const override
+		                                          const std::span<const uint8_t> value) const
 		{
 			if (fail_writes) return {false, "test publication failure"};
 			binary[std::string(name)] = {value.begin(), value.end()};
 			return {};
 		}
 
-		int64_t seconds_since_written(std::string_view) const override { return 0; }
+		int64_t seconds_since_written(std::string_view) const { return 0; }
 		void fail_writes_now() const { fail_writes = true; }
 		void allow_writes() const { fail_writes = false; }
 		void fail_reads_now() const { fail_reads = true; }

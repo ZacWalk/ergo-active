@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <concepts>
 #include <cwchar>
 #include <cstdint>
 #include <cstdio>
@@ -42,18 +43,82 @@ struct activity_store_read_result
 	explicit operator bool() const { return success; }
 };
 
-struct activity_store
+template <class T>
+concept activity_store_like = requires(const T& s, std::string_view name, std::string& text, std::string_view text_in,
+                                       std::vector<uint8_t>& bin, std::span<const uint8_t> bin_in) {
+	{ s.read_text(name, text) } -> std::same_as<activity_store_read_result>;
+	{ s.write_text_atomic(name, text_in) } -> std::same_as<activity_store_result>;
+	{ s.read_binary(name, bin) } -> std::same_as<activity_store_read_result>;
+	{ s.write_binary_atomic(name, bin_in) } -> std::same_as<activity_store_result>;
+	{ s.seconds_since_written(name) } -> std::convertible_to<int64_t>;
+};
+
+// Non-owning type-erased view of any activity_store_like object (zero inheritance, zero heap allocation).
+class activity_store_ref final
 {
-	virtual ~activity_store() = default;
+	struct ops_table
+	{
+		activity_store_read_result (*read_text)(const void*, std::string_view, std::string&);
+		activity_store_result (*write_text_atomic)(const void*, std::string_view, std::string_view);
+		activity_store_read_result (*read_binary)(const void*, std::string_view, std::vector<uint8_t>&);
+		activity_store_result (*write_binary_atomic)(const void*, std::string_view, std::span<const uint8_t>);
+		int64_t (*seconds_since_written)(const void*, std::string_view);
+	};
 
-	virtual activity_store_read_result read_text(std::string_view name, std::string& value) const = 0;
-	virtual activity_store_result write_text_atomic(std::string_view name, std::string_view value) const = 0;
-	virtual activity_store_read_result read_binary(std::string_view name, std::vector<uint8_t>& value) const = 0;
-	virtual activity_store_result write_binary_atomic(std::string_view name, std::span<const uint8_t> value) const = 0;
+	template <activity_store_like T> static consteval ops_table make_ops() noexcept
+	{
+		return {
+			[](const void* p, const std::string_view name, std::string& value)
+		{ return static_cast<const T*>(p)->read_text(name, value); },
+			[](const void* p, const std::string_view name, const std::string_view value)
+		{ return static_cast<const T*>(p)->write_text_atomic(name, value); },
+			[](const void* p, const std::string_view name, std::vector<uint8_t>& value)
+		{ return static_cast<const T*>(p)->read_binary(name, value); },
+			[](const void* p, const std::string_view name, const std::span<const uint8_t> value)
+		{ return static_cast<const T*>(p)->write_binary_atomic(name, value); },
+			[](const void* p, const std::string_view name)
+		{ return static_cast<int64_t>(static_cast<const T*>(p)->seconds_since_written(name)); },
+		};
+	}
 
-	// Seconds since the file was written.  Missing or unreadable files return
-	// zero, which makes a restart with no prior state behave like a fresh run.
-	virtual int64_t seconds_since_written(std::string_view name) const = 0;
+	const void* _state = nullptr;
+	const ops_table* _ops = nullptr;
+
+public:
+	activity_store_ref() noexcept = default;
+	activity_store_ref(std::nullptr_t) noexcept {}
+
+	template <activity_store_like T> activity_store_ref(const T* store) noexcept : _state(store)
+	{
+		if (_state)
+		{
+			static constexpr ops_table ops = make_ops<T>();
+			_ops = &ops;
+		}
+	}
+
+	explicit operator bool() const noexcept { return _state != nullptr && _ops != nullptr; }
+
+	activity_store_read_result read_text(const std::string_view name, std::string& value) const
+	{
+		return _ops->read_text(_state, name, value);
+	}
+	activity_store_result write_text_atomic(const std::string_view name, const std::string_view value) const
+	{
+		return _ops->write_text_atomic(_state, name, value);
+	}
+	activity_store_read_result read_binary(const std::string_view name, std::vector<uint8_t>& value) const
+	{
+		return _ops->read_binary(_state, name, value);
+	}
+	activity_store_result write_binary_atomic(const std::string_view name, const std::span<const uint8_t> value) const
+	{
+		return _ops->write_binary_atomic(_state, name, value);
+	}
+	int64_t seconds_since_written(const std::string_view name) const
+	{
+		return _ops->seconds_since_written(_state, name);
+	}
 };
 
 struct daily_record
@@ -86,9 +151,9 @@ public:
 
 	daily_stats() { ensure_today(); }
 
-	explicit daily_stats(activity_store* store) : _store(store)
+	explicit daily_stats(const activity_store_ref store) : _store(store)
 	{
-		if (_store != nullptr) load();
+		if (_store) load();
 		ensure_today();
 	}
 
@@ -237,7 +302,7 @@ public:
 	}
 
 private:
-	activity_store* _store = nullptr;
+	activity_store_ref _store;
 	std::vector<daily_record> _records;
 	int _tick_accumulator = 0;
 	int _break_interval = 0;
@@ -249,7 +314,7 @@ private:
 #if defined(_MSC_VER)
 		::localtime_s(&result, &value);
 #else
-		if (const auto* const local = std::localtime(&value)) result = *local;
+		::localtime_r(&value, &result);
 #endif
 		return result;
 	}
@@ -274,7 +339,7 @@ private:
 		if (_records.empty() || std::wcscmp(_records.back().date, today_str) != 0)
 		{
 			daily_record r = {};
-			std::copy(std::begin(today_str), std::end(today_str), std::begin(r.date));
+			std::ranges::copy(today_str, std::begin(r.date));
 			// Scored now, not at the first tick: the dashboard shows the score as soon as it
 			// opens, and an unscored day would read as a red 0 until then.
 			r.score = compute_score(r, _break_interval);
@@ -285,10 +350,10 @@ private:
 
 	void load()
 	{
-		if (_store == nullptr) return;
+		if (!_store) return;
 
 		std::string contents;
-		const auto result = _store->read_text("history.csv", contents);
+		const auto result = _store.read_text("history.csv", contents);
 		if (!result)
 		{
 			if (!result.not_found) _last_storage_error = result.diagnostic;
@@ -317,7 +382,7 @@ private:
 
 	bool save() const
 	{
-		if (_store == nullptr) return true;
+		if (!_store) return true;
 
 		std::ostringstream out;
 		out << "date,active_minutes,break_count,longest_stretch,score,keyboard_ticks,mouse_ticks,"
@@ -348,7 +413,7 @@ private:
 		}
 
 		const auto csv = out.str();
-		const auto result = _store->write_text_atomic("history.csv", csv);
+		const auto result = _store.write_text_atomic("history.csv", csv);
 		_last_storage_error = result.success ? std::string{} : result.diagnostic;
 		return result.success;
 	}
@@ -377,9 +442,9 @@ public:
 
 	usage_data() = default;
 
-	explicit usage_data(activity_store* store) : _store(store)
+	explicit usage_data(const activity_store_ref store) : _store(store)
 	{
-		if (_store != nullptr) load();
+		if (_store) load();
 	}
 
 	// Neither loads nor saves, so tests cannot touch the user's usage file.
@@ -520,7 +585,7 @@ private:
 	static constexpr uint32_t FileVersion = 2;
 	static constexpr int SecondsPerTick = 60 / TimerGap;
 
-	activity_store* _store = nullptr;
+	activity_store_ref _store;
 	usage_tick _uses[MaxUses]{};
 	uint8_t _break_markers[MaxUses]{};
 	int _last_break = 0;
@@ -534,14 +599,14 @@ private:
 #if defined(_MSC_VER)
 		::localtime_s(&result, &value);
 #else
-		if (const auto* const local = std::localtime(&value)) result = *local;
+		::localtime_r(&value, &result);
 #endif
 		return result;
 	}
 
 	bool save() const
 	{
-		if (_store == nullptr) return true;
+		if (!_store) return true;
 
 		std::vector<uint8_t> bytes;
 		bytes.reserve(sizeof(FileVersion) + sizeof(_uses) + sizeof(_break_markers) + sizeof(_last_break) +
@@ -560,17 +625,17 @@ private:
 		append(_break_markers, sizeof(_break_markers));
 		append(&_last_break, sizeof(_last_break));
 		append(&_now_break, sizeof(_now_break));
-		const auto result = _store->write_binary_atomic("usage.dat", bytes);
+		const auto result = _store.write_binary_atomic("usage.dat", bytes);
 		_last_storage_error = result.success ? std::string{} : result.diagnostic;
 		return result.success;
 	}
 
 	void load()
 	{
-		if (_store == nullptr) return;
+		if (!_store) return;
 
 		std::vector<uint8_t> bytes;
-		const auto result = _store->read_binary("usage.dat", bytes);
+		const auto result = _store.read_binary("usage.dat", bytes);
 		if (!result)
 		{
 			if (!result.not_found) _last_storage_error = result.diagnostic;
@@ -597,7 +662,7 @@ private:
 		read(&_last_break, sizeof(_last_break));
 		read(&_now_break, sizeof(_now_break));
 
-		const int64_t away = std::max<int64_t>(0, _store->seconds_since_written("usage.dat"));
+		const int64_t away = std::max<int64_t>(0, _store.seconds_since_written("usage.dat"));
 		const step_events gap = age(away / SecondsPerTick);
 		const time_t now = std::time(nullptr);
 		_break_while_closed = gap.break_completed && same_local_day(now - static_cast<time_t>(away), now);

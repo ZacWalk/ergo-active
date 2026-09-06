@@ -24,12 +24,12 @@
 
 #include <windows.h>
 
-class win_input_monitor final : public input_monitor
+class win_input_monitor final
 {
 public:
 	win_input_monitor() { seed(); }
 
-	input_sample sample() override
+	input_sample sample()
 	{
 		LASTINPUTINFO last_input{sizeof(LASTINPUTINFO)};
 		if (!GetLastInputInfo(&last_input) || last_input.dwTime == _last_input_tick) return {};
