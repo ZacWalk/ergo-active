@@ -78,7 +78,7 @@ ctest --preset linux-debug -L ergo-active
 ```
 
 The executable stays in the build tree. The label adds `ergo_active_offscreen`:
-the dashboard on SDL's offscreen driver for three seconds, with runtime, settings
+the dashboard on SDL's offscreen driver for two seconds, with runtime, settings
 and data folders of its own, so it neither shows nor meets a running reminder,
 then SIGTERM, which must end it cleanly; the agent test uses the same folders.
 Under WSL, build from the Linux file system: configure with
