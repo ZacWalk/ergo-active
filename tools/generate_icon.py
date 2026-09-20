@@ -22,7 +22,7 @@ def draw(canvas: Canvas) -> None:
 
 
 def tray(canvas: Canvas, level: int) -> None:
-    """The disc and pixel check used by desktop_tray::make_icon, in its 16-unit view."""
+    """The disc and pixel check make_tray_icon draws in src/app.c, in its 16-unit view."""
     colour = ((78, 201, 111), (224, 160, 32), (224, 64, 64))[level]
     canvas.circle(50, 50, 46.875, colour)
     for x, y in [(5 + i, 9 + i) for i in range(4)] + [(8 + i, 12 - i) for i in range(5)]:

@@ -1,86 +1,100 @@
-# ergo-active – agent instructions
+# ergo-active
 
-ergo-active is a break reminder for Windows and Linux built on libdesktop's
-`core`, `platform`, `render` and `ui` libraries. [README.md](README.md)
-describes what it does and how to build it.
+A break reminder for Windows, Linux and macOS that samples keyboard and mouse activity and reminds the user to take
+breaks: a C17 application on libdesktop's platform and views UI, with the prefix `ea_`. The workspace's shared rules
+are in [dd's docs](../dd/README.md); this file holds what is particular to ergo-active.
 
-## Build and test
+## Commands
 
-- Build and test with `CMAKE_BUILD_PARALLEL_LEVEL=2`, through
-  `.\dd.ps1 test -L ergo-active` (or `./dd test -L ergo-active` on Linux/macOS).
-  Never launch the app (`.\dd.ps1 run`): a second instance signals
-  the user's running one to show itself.
-- On Linux and macOS, `./dd build` and `./dd test -L ergo-active` drive CMake's
-  `linux-debug`/`linux-release` and `macos-debug`/`macos-release` presets. Its
-  `ergo_active_offscreen` starts the dashboard over SDL's
-  offscreen driver with runtime, settings and data folders of its own, so it
-  neither shows a window nor signals a running reminder; launch it no other way.
-- `ergo_active_agent` and `ergo_active_mcp` test the MCP server (`-mcp`,
-  [docs/mcp.md](docs/mcp.md) and
-  [libdesktop's docs/mcp.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/mcp.md)),
-  safe beside a running reminder on both systems: a session takes no instance
-  lock, neither signalling the reminder nor answering its signal, and it saves
-  nothing and installs no tray, as `desktop_activity_store` and `desktop_tray`
-  are made for it and libdesktop keeps what it writes to the settings in
-  memory, so it reminds in its window.
-- `dd.ps1` (Windows) and `./dd` (Linux/macOS) are thin local wrappers over
-  `CMakePresets.json`; pinned dependencies are declared in
-  `cmake/dd-dependencies.json` and fetched by `cmake/dependencies.cmake`.
-- libdesktop is pinned in `cmake/dd-dependencies.json`, the one record of it; a
-  sibling `..\libdesktop` checkout is built in its place when present.
-- Every target builds with no warnings, at `/W4` with MSVC and `-Wall -Wextra`
-  with GCC, and `.clang-tidy` names the bug-finding and performance checks the
-  code is kept clean against; a deliberate exception is a
-  `// NOLINT(check): reason` on its line.
-- `.clang-format` is the layout (tabs, Allman braces, 120 columns).
-  `.\dd.ps1 fmt` applies it to `include`, `src` and `tests` only, given
-  clang-format on PATH (Visual Studio installs one in `VC\Tools\Llvm\x64\bin`).
+Run from the repository root: `.\dd.ps1 <command>` in PowerShell on Windows, `./dd <command>` on Linux and macOS.
+Arguments after a build command go to `cmake --build`, and after a test command to `ctest`.
 
-## Layers
+| Task | Command |
+| --- | --- |
+| Build Debug and Release | `.\dd.ps1 build` (`debug` or `release` for one) |
+| Test, headless | `.\dd.ps1 test-debug` (`test-release`, `test` for both) |
+| This repository's tests | `.\dd.ps1 test-debug -L ergo-active` |
+| One test, after a build | `ctest --preset debug -R ergo-active-dashboard` (`linux-debug`, `macos-debug` elsewhere) |
+| One case | `build\debug\ergo-active_tests.exe --data tests "dashboard.unknown_activity"`; `--list` names them |
+| Sanitizers | `.\dd.ps1 asan -L headless` (AddressSanitizer, and fatal UBSan with GCC) |
+| Format | `.\dd.ps1 fmt` (`src` only) |
+| Analysis, after a Debug build | `pwsh ..\tools\analyze.ps1 -Project ergo-active`; `-Tidy` runs `.clang-tidy` instead |
+| Icons | `python tools\generate_icon.py` rewrites `src\res`'s icons; `--check` compares without writing |
+| Remove the builds | `.\dd.ps1 clean` |
+| MSVC's environment in this shell | `.\dd.ps1 env` (Windows only) |
 
-Each source file in `src/` belongs to one layer:
+## Layout
 
-- `data.h`, `dashboard-layout.h`, `dashboard-policy.h`, `app-services.h` – the
-  platform-neutral activity model and file formats, control layout, reminder
-  policy, and the service contracts the dashboard talks to.
-- `ui-frame.h`, `main.cpp` – the dashboard's menus, content and logic, and the
-  application lifecycle on libdesktop's `ui::shell`. The dashboard,
-  `main_frame`, is the content under the menu bar: the shell's tree owns it,
-  it owns its canvas, slider and numeric editor, and it knows the window by its
-  id. The application makes the services before it and reaches it through
-  `content()`; nothing keeps a pointer to it.
-- `desktop-services.h` – adapters from those contracts to libdesktop's
-  app-data, file, settings, clipboard, tray and screen-lock services.
-- `win-services.h` – the only Windows code: `GetLastInputInfo`. No other file
-  includes a Windows header.
-- `linux-services.h`, `linux-services.cpp` – the only Linux code: an X11
-  session's idle time and pointer through libX11 and libXss, loaded by name.
-  Elsewhere, Wayland included, each sample says activity is unknown.
-
-Generic GUI, tray, settings and file behavior belongs in libdesktop, not here.
+- `src/app.c` owns state, the timer, tray and instance lock; `src/main.c` starts the platform.
+- `src/views.c` owns view definitions, commands and the tray menu; `src/agent.c` owns the MCP tools.
+- `src/dashboard.c` owns reminder policy; `src/model.c` owns storage and scoring; `src/chart.c` draws the charts.
+- `src/services.c` fills `ea_host` for persistence and time; `src/native.h` is the platform-specific input seam.
+- `tests/`: one program, `ergo-active_tests`, runs the suites `usage` and `dashboard` over `memory_host.h`, an
+  `ea_host` in memory. `test_mcp_session.py` drives an agent session; `run-until-term.sh` and `manifest.cmake` are the
+  offscreen and manifest tests.
+- `tools/generate_icon.py` generates `src/res` with `iconlib.py`; `include/dd.h` and `tests/dd_test.h` are dd's copies.
 
 ## Rules
 
-- Keep the dashboard's charts, stat cards, slider, numeric editor, keyboard
-  focus, menus, tray policy and reminders; never replace them with a generic
-  list or a placeholder.
-- `dashboard_layout::measure()`, called from `main_frame::layout_content`, is
-  the only source of control geometry.
-- `usage_data::step()` detects breaks and micro-pauses and reports them to
-  `daily_stats` through `step_events`; never infer one from a notification.
-- `usage_data::age()` counts missed timer periods, restarts and sleep included,
-  as idle. A break completed in a gap counts only when the gap began today.
-- A sample whose activity is unknown records nothing and raises no reminder;
-  the dashboard says so rather than counting the time as rest.
-- With no tray installed the window is never hidden, since nothing could bring
-  it back: Hide to tray is not offered, closing exits, and reminders and the
-  tooltip's status show in the window.
-- Usage and history flush every five minutes, at session end, on exit and in
-  teardown. `-data:<folder>` keeps both in that folder instead of the user's;
-  an agent session given made-up files there is how the README's screenshot is
-  taken.
-- The graph shows the whole four-hour window at any width, and the slider and
-  the box always show the same interval.
-- The instance lock is `Local\ergo-active-single-instance`. A second process
-  sends the `ergo-active-show-window` signal and exits; never find the running
-  instance by its window.
+- **One state**: `ea_app_state()` returns the run's static state. Restore `scratch` and `agent_arena` after use and
+  free them in `stop`; allocate through `sys_heap_allocator()` ([memory.md](../dd/docs/memory.md#the-rules)).
+- **Policy is pure**: `dashboard.c` and `model.c` reach files, the clock, the setting and the log only through
+  `ea_host`, which `services.c` fills and `tests/memory_host.h` fakes. Put behaviour there, and test it there.
+- **System calls are fenced** in `native_*.c`, the only files with a system header or a platform test; what any
+  application could use belongs in libdesktop ([c.md](../dd/docs/c.md#the-operating-system-and-fenced-files)).
+- **Thread hand-off**: `receive_signal` only posts to the dashboard; it never calls the UI
+  ([design.md](docs/design.md#lifetime-and-storage)).
+- **Sampling**: `ea_period` samples only once a period has elapsed. Keep missed periods, unknown input and lock
+  distinct ([design.md](docs/design.md#from-activity-to-reminders)).
+- **One instance**: the lock is `ergo-active`, and a second copy sends `ergo-active-show-window` and quits. Never look
+  for the running copy by its window.
+- **An agent session** takes no lock, shows no tray, saves no history (`ea_services_open` with `saves` false) and keeps
+  its settings in memory; Exit is refused to agents ([apps.md](../dd/docs/apps.md#agent-mode)).
+- **Views**: `views.c`'s definitions are the only control geometry, with one callback per view; the slider and the box
+  show one interval, `ea_delay` ([apps.md](../dd/docs/apps.md#views-in-slots)).
+- **A call a library lacks** is worked around in the application and marked at the work-around with a comment,
+  `NEEDS <lib>: <the call's signature> - <what it does>`, as `ea_tray_heard` in `app.c` is.
+- **Warnings are errors** under `cmake/dd-c.cmake` ([c.md](../dd/docs/c.md#warnings)).
+- **Tests** touch only folders of their own ([testing.md](../dd/docs/testing.md#what-a-test-may-touch)).
+
+## Boundaries
+
+- **Always:** keep policy in `dashboard.c` or `model.c` and test it through `tests/memory_host.h`; give a session you
+  start a folder of its own with `-data:<folder>`.
+- **Ask first:** changing the layout of `usage.dat` or `history.csv`, the `Delay` or `window_rect` settings, the lock
+  or signal names, an MCP tool's name, tier or arguments, the libdesktop pin in `cmake/dd-dependencies.json`, or
+  `include/dd.h`.
+- **Never:** launch the application (`.\dd.ps1 run`, or its executable) unattended: it signals the user's running
+  reminder to show itself, or becomes the reminder and saves to the user's data. Use the headless tests, or an agent
+  session (`-mcp`), which takes no lock and saves no history.
+- **Never:** call the operating system outside `native_*.c`; declare the call in `native.h`, or add it to libdesktop
+  when every application could use it.
+- **Never:** edit dd's copies; change the master and sync ([dd-h.md](../dd/docs/dd-h.md#changing-it)).
+
+## Before finishing
+
+1. Build: `.\dd.ps1 build`. Warnings are errors.
+2. Test what the change touches: `.\dd.ps1 test-debug -R ergo-active-dashboard` (`-usage`, `-agent`, `-mcp`); then
+   `.\dd.ps1 test`.
+3. Sanitizers, as CI runs them: `.\dd.ps1 asan -L headless`.
+4. Format: `.\dd.ps1 fmt`.
+5. A change to an MCP tool, the view's fields or a command updates [docs/mcp.md](docs/mcp.md) and
+   `tests/test_mcp_session.py`.
+6. Report the commands you ran, what failed, and the platforms you did not check: CI builds Windows alone.
+
+## Documents
+
+| Read | When |
+| --- | --- |
+| [README.md](README.md) | for what the application does, and the Linux, macOS and icon notes |
+| [docs/design.md](docs/design.md) | before changing sampling, reminders, lifecycle, tray behavior or storage |
+| [docs/mcp.md](docs/mcp.md) | before changing an MCP tool, the view's fields or a command's tier |
+| [../libdesktop/docs/mcp.md](../libdesktop/docs/mcp.md) | for the agent session's switches, tiers and generic tools |
+| [../libdesktop/docs/ui.md](../libdesktop/docs/ui.md) | before changing a view, a command or the tray menu |
+| [../libdesktop/docs/platform.md](../libdesktop/docs/platform.md) | before changing the window, the tray or the run |
+| [../dd/docs/apps.md](../dd/docs/apps.md) | before changing how the application is put together |
+| [../dd/docs/memory.md](../dd/docs/memory.md) | before allocating, or handing data to another thread |
+| [../dd/docs/threads.md](../dd/docs/threads.md) | before adding work off the UI thread |
+| [../dd/docs/testing.md](../dd/docs/testing.md) | before adding a test |
+| [../dd/docs/build.md](../dd/docs/build.md) | for the wrappers, the checks and analysis |
+| [../dd/docs/c.md](../dd/docs/c.md) | for the C rules |
