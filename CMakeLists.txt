@@ -78,6 +78,8 @@ set(ergo_active_sources
     src/dashboard.h
     src/model.c
     src/model.h
+    src/saver.c
+    src/saver.h
     src/services.c
     src/services.h
     src/views.c
@@ -121,12 +123,13 @@ if(BUILD_TESTING)
         tests/dd_test.h
         tests/ergo-active_tests.h
         tests/ergo-active_tests_main.c
+        tests/input_tests.c
         tests/memory_host.h
         tests/usage_tests.c)
     dd_c_target(ergo-active_tests)
     target_include_directories(ergo-active_tests PRIVATE src tests)
     target_link_libraries(ergo-active_tests PRIVATE libdesktop::ui libdesktop::platform ${ergo_active_native_libraries})
-    foreach(suite IN ITEMS usage dashboard)
+    foreach(suite IN ITEMS usage dashboard input)
         add_test(NAME ergo-active-${suite}
             COMMAND ergo-active_tests --data "${PROJECT_SOURCE_DIR}/tests" "${suite}.*")
         set_tests_properties(ergo-active-${suite} PROPERTIES LABELS "ergo-active;headless" TIMEOUT 60)

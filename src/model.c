@@ -7,24 +7,20 @@
 #include <stdio.h>
 #include <string.h>
 
-/* The version of usage.dat, and the bytes it takes: a version, the window's uses and markers, and the two counters. */
+/* The version of usage.dat, and the largest figure a history row holds. */
 enum
 {
 	EA_USAGE_VERSION = 2,
-	EA_USAGE_FILE_BYTES = 4 + EA_MAX_USES * 16 + EA_MAX_USES + 4 + 4,
 	EA_TWENTY_MINUTES = 20 * EA_TICKS_PER_MINUTE,
-	/* One history row, at most: a date and nine integers, each in 11 characters with its comma. */
-	EA_HISTORY_ROW_BYTES = 256,
-	EA_HISTORY_HEADER_BYTES = 128,
 	/* The largest figure a history row holds: the longest stretch the window counts, in minutes, since its ticks since a
 	   break stop at INT32_MAX. Every other figure counts within one day, far below it. The score's and the pie's
 	   arithmetic over figures this size stays within 32 bits. */
 	EA_MAX_FIGURE = INT32_MAX / EA_TICKS_PER_MINUTE
 };
 
-static const char ea_history_header[] =
+static const char ea_history_columns[] =
 	"date,active_minutes,break_count,longest_stretch,score,keyboard_ticks,mouse_ticks,idle_ticks,locked_ticks,"
-	"micro_pauses\n";
+	"micro_pauses";
 
 /* From 1601-01-01, the system's epoch, to 1970-01-01, in days. */
 static const int64_t ea_epoch_1601_days = 134774;
@@ -74,13 +70,6 @@ static void date_text(const ea_day day, char out[16])
 	out[15] = '\0';
 }
 
-static bool same_day(const ea_host* host, const int64_t a, const int64_t b)
-{
-	const ea_day da = host->local_day(host->ctx, a);
-	const ea_day db = host->local_day(host->ctx, b);
-	return da.year == db.year && da.month == db.month && da.day == db.day;
-}
-
 static int32_t read_i32le(dd_reader* reader)
 {
 	return (int32_t)dd_read_u32le(reader);
@@ -114,7 +103,35 @@ static int32_t add_ticks(const int32_t count, const int64_t ticks)
 	return ticks >= (int64_t)INT32_MAX - count ? INT32_MAX : (int32_t)(count + ticks);
 }
 
+/* The stretch since the last break moved: a twenty-minute mark it passed is due until shown, and a break starts the
+   marks again. */
+static void track_eye(ea_usage* usage)
+{
+	if (usage->last_break == 0)
+	{
+		usage->eye_mark = 0;
+		usage->eye_due = false;
+		return;
+	}
+	const int32_t mark = usage->last_break / EA_TWENTY_MINUTES;
+	if (mark > usage->eye_mark)
+	{
+		usage->eye_mark = mark;
+		usage->eye_due = true;
+	}
+}
+
 /* ---- The rolling window ----------------------------------------------------------------------------------------------- */
+
+/* Moves the window on by ticks it holds no input for. */
+static void shift_window(ea_usage* usage, const int64_t ticks)
+{
+	const size_t shift = (size_t)(ticks < EA_MAX_USES ? ticks : EA_MAX_USES);
+	memmove(&usage->uses[shift], &usage->uses[0], sizeof usage->uses[0] * (EA_MAX_USES - shift));
+	memset(&usage->uses[0], 0, sizeof usage->uses[0] * shift);
+	memmove(&usage->break_markers[shift], &usage->break_markers[0], EA_MAX_USES - shift);
+	memset(&usage->break_markers[0], 0, shift);
+}
 
 static void usage_load(ea_usage* usage, dd_arena* scratch)
 {
@@ -136,12 +153,14 @@ static void usage_load(ea_usage* usage, dd_arena* scratch)
 
 	if (bytes.len < EA_USAGE_FILE_BYTES)
 	{
+		usage->damaged = true;
 		dd_arena_restore(scratch, mark);
 		return;
 	}
 	dd_reader reader = dd_reader_make(bytes);
 	if (dd_read_u32le(&reader) != EA_USAGE_VERSION)
 	{
+		usage->damaged = true;
 		dd_arena_restore(scratch, mark);
 		return;
 	}
@@ -170,32 +189,40 @@ static void usage_load(ea_usage* usage, dd_arena* scratch)
 		memset(usage->break_markers, 0, sizeof usage->break_markers);
 		usage->last_break = 0;
 		usage->now_break = 0;
+		usage->damaged = true;
 		return;
 	}
 
-	const int64_t away_seconds = usage->host->seconds_since_written(usage->host->ctx, dd_string_cstr("usage.dat"));
-	const int64_t away = away_seconds > 0 ? away_seconds : 0;
-	const ea_step_events gap = ea_usage_age(usage, away / EA_SECONDS_PER_TICK);
-	const int64_t now = usage->host->utc_now(usage->host->ctx);
-	usage->break_while_closed = gap.break_completed && same_day(usage->host, now - away * 10000000, now);
+	const int64_t usage_age = usage->host->seconds_since_written(usage->host->ctx, dd_string_cstr("usage.dat"));
+	const int64_t history_age = usage->host->seconds_since_written(usage->host->ctx, dd_string_cstr("history.csv"));
+	const int64_t written = usage_age > 0 ? usage_age : 0;
+	/* history.csv is saved first and usage.dat after it. A usage.dat older than history.csv, by more than a tick, is a
+	   save that stopped between them: the days already count the run between the two, whose input this window never
+	   kept. That run moves the window on with nothing in it, as a stretch without a break, so a break it held is not
+	   counted again; only the time since history.csv was written is time away. */
+	const int64_t counted = history_age > 0 && written - history_age > EA_SECONDS_PER_TICK ? written - history_age : 0;
+	const int64_t counted_ticks = counted / EA_SECONDS_PER_TICK;
+	const int64_t away_ticks = written / EA_SECONDS_PER_TICK - counted_ticks;
+	if (counted_ticks > 0)
+	{
+		shift_window(usage, counted_ticks);
+		usage->now_break = 0;
+		usage->last_break = add_ticks(usage->last_break, counted_ticks);
+	}
+	/* The time away ends now, so a break completed within it completed the ticks after it before now. */
+	const ea_step_events gap = ea_usage_age(usage, away_ticks);
+	if (gap.break_completed)
+	{
+		usage->break_while_closed = true;
+		usage->break_closed_utc = usage->host->utc_now(usage->host->ctx) - gap.ticks_after_break * EA_UNITS_PER_TICK;
+	}
 }
 
-static bool usage_save(ea_usage* usage, dd_arena* scratch)
+/* usage.dat's bytes: the version, the window's uses and markers, and the two counters. */
+size_t ea_usage_format(const ea_usage* usage, const dd_slice_u8 out)
 {
-	if (!usage->stored)
-	{
-		return true;
-	}
-
-	const dd_arena_mark mark = dd_arena_save(scratch);
-	const dd_slice_u8 storage = dd_arena_bytes(scratch, EA_USAGE_FILE_BYTES);
-	if (storage.p == NULL)
-	{
-		(void)snprintf(usage->error, EA_ERROR_BYTES, "Could not build usage.dat");
-		dd_arena_restore(scratch, mark);
-		return false;
-	}
-	dd_writer writer = dd_writer_make(storage);
+	LD_CHECK(out.len >= EA_USAGE_FILE_BYTES);
+	dd_writer writer = dd_writer_make(out);
 	dd_write_u32le(&writer, EA_USAGE_VERSION);
 	for (size_t i = 0; i < EA_MAX_USES; ++i)
 	{
@@ -205,17 +232,8 @@ static bool usage_save(ea_usage* usage, dd_arena* scratch)
 	dd_write_bytes(&writer, dd_view_of(usage->break_markers, sizeof usage->break_markers));
 	dd_write_u32le(&writer, (uint32_t)usage->last_break);
 	dd_write_u32le(&writer, (uint32_t)usage->now_break);
-
-	dd_error error = {0};
-	const dd_status status = usage->host->write(usage->host->ctx, dd_string_cstr("usage.dat"),
-	                                            dd_slice_u8_view(storage), &error);
-	usage->error[0] = '\0';
-	if (status != DD_OK)
-	{
-		set_error(usage->error, &error);
-	}
-	dd_arena_restore(scratch, mark);
-	return status == DD_OK;
+	LD_CHECK(!writer.failed);
+	return writer.pos;
 }
 
 void ea_usage_open(ea_usage* usage, const ea_host* host, const bool stored, dd_arena* scratch)
@@ -227,11 +245,14 @@ void ea_usage_open(ea_usage* usage, const ea_host* host, const bool stored, dd_a
 	{
 		usage_load(usage, scratch);
 	}
+	/* The marks a loaded stretch has passed were the last run's to show. */
+	usage->eye_mark = usage->last_break / EA_TWENTY_MINUTES;
+	usage->eye_due = false;
 }
 
 ea_step_events ea_usage_step(ea_usage* usage, const int64_t mouse, const int64_t keyboard)
 {
-	ea_step_events events = {false, false};
+	ea_step_events events = {false, false, 0};
 
 	memmove(&usage->uses[1], &usage->uses[0], sizeof usage->uses[0] * (EA_MAX_USES - 1));
 	memmove(&usage->break_markers[1], &usage->break_markers[0], EA_MAX_USES - 1);
@@ -270,31 +291,38 @@ ea_step_events ea_usage_step(ea_usage* usage, const int64_t mouse, const int64_t
 	{
 		fill_markers(usage, usage->now_break);
 	}
+	track_eye(usage);
 	return events;
 }
 
 ea_step_events ea_usage_age(ea_usage* usage, const int64_t ticks)
 {
-	ea_step_events events = {false, false};
+	ea_step_events events = {false, false, 0};
 	if (ticks <= 0)
 	{
 		return events;
 	}
 
-	const size_t shift = (size_t)(ticks < EA_MAX_USES ? ticks : EA_MAX_USES);
-	memmove(&usage->uses[shift], &usage->uses[0], sizeof usage->uses[0] * (EA_MAX_USES - shift));
-	memset(&usage->uses[0], 0, sizeof usage->uses[0] * shift);
-	memmove(&usage->break_markers[shift], &usage->break_markers[0], EA_MAX_USES - shift);
-	memset(&usage->break_markers[0], 0, shift);
+	shift_window(usage, ticks);
 
-	/* Capped: past a full window the idle run's length no longer changes anything. */
+	/* Capped: past a full window the idle run's length no longer changes anything. The sum is taken only where it fits. */
 	const int32_t idle_before = usage->now_break;
-	const int64_t idle_now = (int64_t)usage->now_break + ticks;
 	const int64_t cap = (int64_t)EA_MAX_USES + EA_THREE_MINUTES;
-	usage->now_break = (int32_t)(idle_now < cap ? idle_now : cap);
+	int64_t idle_now = idle_before;
+	if (idle_before < cap)
+	{
+		idle_now = ticks >= cap - idle_before ? cap : (int64_t)idle_before + ticks;
+	}
+	usage->now_break = (int32_t)idle_now;
 	if (usage->now_break >= EA_THREE_MINUTES)
 	{
-		events.break_completed = idle_before < EA_THREE_MINUTES;
+		if (idle_before < EA_THREE_MINUTES)
+		{
+			/* The tick that makes the run three minutes long completes the break; the ticks after it lie within the aged time. */
+			const int64_t completing = EA_THREE_MINUTES - idle_before;
+			events.break_completed = true;
+			events.ticks_after_break = ticks - completing;
+		}
 		usage->last_break = 0;
 		fill_markers(usage, usage->now_break);
 	}
@@ -302,19 +330,16 @@ ea_step_events ea_usage_age(ea_usage* usage, const int64_t ticks)
 	{
 		usage->last_break = add_ticks(usage->last_break, ticks);
 	}
+	track_eye(usage);
 	return events;
 }
 
-bool ea_usage_take_break_while_closed(ea_usage* usage)
+bool ea_usage_take_break_while_closed(ea_usage* usage, int64_t* completed_utc)
 {
 	const bool taken = usage->break_while_closed;
+	*completed_utc = usage->break_closed_utc;
 	usage->break_while_closed = false;
 	return taken;
-}
-
-bool ea_usage_flush(ea_usage* usage, dd_arena* scratch)
-{
-	return usage_save(usage, scratch);
 }
 
 int32_t ea_usage_last_break_minutes(const ea_usage* usage)
@@ -338,14 +363,15 @@ int32_t ea_usage_minutes_until_warning(const ea_usage* usage, const int32_t dela
 	return left > 0 ? left : 0;
 }
 
-/* The 20-20-20 rule: fires every twenty minutes of continuous activity. */
+/* The 20-20-20 rule: due at each twenty minutes of the stretch without a break, and shown once the input is active. */
 bool ea_usage_should_show_eye_reminder(const ea_usage* usage)
 {
-	if (usage->last_break == 0)
-	{
-		return false;
-	}
-	return (usage->last_break % EA_TWENTY_MINUTES) == 0 && ea_usage_is_active(usage);
+	return usage->eye_due && ea_usage_is_active(usage);
+}
+
+void ea_usage_eye_reminder_shown(ea_usage* usage)
+{
+	usage->eye_due = false;
 }
 
 /* ---- The day's figures ------------------------------------------------------------------------------------------------ */
@@ -430,26 +456,61 @@ static void push_record(ea_daily* daily, const ea_daily_record* record)
 	daily->count += 1;
 }
 
-/* A new record when the local day has changed. A new day is scored at once: the dashboard shows the score as soon as it
-   opens, and an unscored day would read as a red 0 until then. */
+/* The index of the day's record, or SIZE_MAX where the history holds none. */
+static size_t find_day(const ea_daily* daily, const char* date)
+{
+	for (size_t i = daily->count; i > 0; --i)
+	{
+		if (strcmp(daily->records[i - 1].date, date) == 0)
+		{
+			return i - 1;
+		}
+	}
+	return SIZE_MAX;
+}
+
+/* Adds a day's record at the end, scored at once: the dashboard shows the score as soon as it opens, and an unscored day
+   would read as a red 0 until then. When the history is full, the oldest record that is not today's makes room. */
+static size_t add_day(ea_daily* daily, const char* date)
+{
+	if (daily->count == EA_MAX_HISTORY)
+	{
+		const size_t drop = daily->today == 0 ? 1 : 0;
+		memmove(&daily->records[drop], &daily->records[drop + 1],
+		        sizeof daily->records[0] * (EA_MAX_HISTORY - drop - 1));
+		daily->count -= 1;
+		if (daily->today > drop)
+		{
+			daily->today -= 1;
+		}
+	}
+	ea_daily_record record;
+	memset(&record, 0, sizeof record);
+	memcpy(record.date, date, sizeof record.date);
+	record.score = ea_daily_compute_score(&record, daily->break_interval);
+	daily->records[daily->count] = record;
+	daily->count += 1;
+	return daily->count - 1;
+}
+
+/* Today's record is the one the history holds for the local day, or a new one. A clock set back to a day already held
+   takes that day's record up again, so a day is never repeated in the history. */
 static void ensure_today(ea_daily* daily)
 {
 	char today[16];
 	date_text(today_of(daily->host), today);
-	if (daily->count == 0 || strcmp(daily->records[daily->count - 1].date, today) != 0)
+	if (daily->count != 0 && strcmp(daily->records[daily->today].date, today) == 0)
 	{
-		ea_daily_record record;
-		memset(&record, 0, sizeof record);
-		memcpy(record.date, today, sizeof record.date);
-		record.score = ea_daily_compute_score(&record, daily->break_interval);
-		push_record(daily, &record);
+		return;
 	}
+	const size_t found = find_day(daily, today);
+	daily->today = found != SIZE_MAX ? found : add_day(daily, today);
 }
 
 static ea_daily_record* today_record(ea_daily* daily)
 {
 	ensure_today(daily);
-	return &daily->records[daily->count - 1];
+	return &daily->records[daily->today];
 }
 
 static void daily_load(ea_daily* daily, dd_arena* scratch)
@@ -473,7 +534,6 @@ static void daily_load(ea_daily* daily, dd_arena* scratch)
 
 	const dd_string contents = dd_string_make(bytes.p, bytes.len);
 	size_t line_start = 0;
-	bool first = true;
 	while (line_start <= contents.len)
 	{
 		size_t line_end = line_start;
@@ -482,17 +542,23 @@ static void daily_load(ea_daily* daily, dd_arena* scratch)
 			line_end += 1;
 		}
 		const bool more = line_end < contents.len;
-		const size_t count = line_end - line_start;
-		if (!first && count > 0)
+		const dd_string line = ld_string_sub(contents, line_start, line_end - line_start);
+		const bool crlf = line.len > 0 && line.p[line.len - 1] == '\r';
+		const dd_string columns = crlf ? ld_string_sub(line, 0, line.len - 1) : line;
+		if (line.len != 0 && !dd_string_eq(columns, dd_string_cstr(ea_history_columns)))
 		{
 			ea_daily_record record;
 			memset(&record, 0, sizeof record);
-			if (ea_daily_parse_record(ld_string_sub(contents, line_start, count), &record))
+			/* A row that is damaged, or repeats a day already loaded, is not loaded: the count of them is logged. */
+			if (!ea_daily_parse_record(line, &record) || find_day(daily, record.date) != SIZE_MAX)
+			{
+				daily->skipped += 1;
+			}
+			else
 			{
 				push_record(daily, &record);
 			}
 		}
-		first = false;
 		if (!more)
 		{
 			break;
@@ -502,24 +568,13 @@ static void daily_load(ea_daily* daily, dd_arena* scratch)
 	dd_arena_restore(scratch, mark);
 }
 
-static bool daily_save(ea_daily* daily, dd_arena* scratch)
+/* history.csv's bytes: the header, then a row for each day in the order the days were made. */
+size_t ea_daily_format(const ea_daily* daily, const dd_slice_u8 out)
 {
-	if (!daily->stored)
-	{
-		return true;
-	}
-
-	const dd_arena_mark mark = dd_arena_save(scratch);
-	const size_t size = EA_HISTORY_HEADER_BYTES + EA_MAX_HISTORY * EA_HISTORY_ROW_BYTES;
-	const dd_slice_u8 storage = dd_arena_bytes(scratch, size);
-	if (storage.p == NULL)
-	{
-		(void)snprintf(daily->error, EA_ERROR_BYTES, "could not format history.csv");
-		dd_arena_restore(scratch, mark);
-		return false;
-	}
-	dd_writer writer = dd_writer_make(storage);
-	dd_write_bytes(&writer, dd_string_bytes(dd_string_cstr(ea_history_header)));
+	LD_CHECK(out.len >= EA_HISTORY_MAX_BYTES);
+	dd_writer writer = dd_writer_make(out);
+	dd_write_bytes(&writer, dd_string_bytes(dd_string_cstr(ea_history_columns)));
+	dd_write_bytes(&writer, dd_string_bytes(dd_string_cstr("\n")));
 	for (size_t i = 0; i < daily->count; ++i)
 	{
 		const ea_daily_record* r = &daily->records[i];
@@ -529,31 +584,39 @@ static bool daily_save(ea_daily* daily, dd_arena* scratch)
 		                            ",%" PRId32 ",%" PRId32 ",%" PRId32 "\n",
 		                            r->date, r->active_minutes, r->break_count, r->longest_stretch, r->score,
 		                            r->keyboard_ticks, r->mouse_ticks, r->idle_ticks, r->locked_ticks, r->micro_pauses);
-		if (length <= 0 || (size_t)length >= sizeof row)
-		{
-			(void)snprintf(daily->error, EA_ERROR_BYTES, "could not format history.csv");
-			dd_arena_restore(scratch, mark);
-			return false;
-		}
+		LD_CHECK(length > 0 && (size_t)length < sizeof row);
 		dd_write_bytes(&writer, dd_view_u8_make((const uint8_t*)row, (size_t)length));
 	}
-	if (writer.failed)
-	{
-		(void)snprintf(daily->error, EA_ERROR_BYTES, "could not format history.csv");
-		dd_arena_restore(scratch, mark);
-		return false;
-	}
+	LD_CHECK(!writer.failed);
+	return writer.pos;
+}
 
-	dd_error error = {0};
-	const dd_status status = daily->host->write(daily->host->ctx, dd_string_cstr("history.csv"),
-	                                            dd_view_u8_make(storage.p, writer.pos), &error);
-	daily->error[0] = '\0';
-	if (status != DD_OK)
+void ea_publish(const ea_host* host, const ea_files* files, const uint64_t sequence, ea_outcome* out)
+{
+	memset(out, 0, sizeof *out);
+	out->sequence = sequence;
+	out->history_status = DD_OK;
+	out->usage_status = DD_OK;
+	if (files->history_stored)
 	{
-		set_error(daily->error, &error);
+		dd_error error = {0};
+		out->history_status = host->write(host->ctx, dd_string_cstr("history.csv"), files->history, &error);
+		if (out->history_status != DD_OK)
+		{
+			set_error(out->history_error, &error);
+		}
 	}
-	dd_arena_restore(scratch, mark);
-	return status == DD_OK;
+	if (out->history_status != DD_OK || !files->usage_stored)
+	{
+		return;
+	}
+	dd_error error = {0};
+	out->usage_attempted = true;
+	out->usage_status = host->write(host->ctx, dd_string_cstr("usage.dat"), files->usage, &error);
+	if (out->usage_status != DD_OK)
+	{
+		set_error(out->usage_error, &error);
+	}
 }
 
 void ea_daily_open(ea_daily* daily, const ea_host* host, const bool stored, dd_arena* scratch)
@@ -565,7 +628,21 @@ void ea_daily_open(ea_daily* daily, const ea_host* host, const bool stored, dd_a
 	{
 		daily_load(daily, scratch);
 	}
+	/* The newest day stands as today's until ensure_today looks, so a full history gives up its oldest day to a new one. */
+	daily->today = daily->count != 0 ? daily->count - 1 : 0;
 	ensure_today(daily);
+}
+
+void ea_daily_roll(ea_daily* daily)
+{
+	ensure_today(daily);
+}
+
+void ea_daily_set_break_interval(ea_daily* daily, const int32_t break_interval)
+{
+	ea_daily_record* today = today_record(daily);
+	daily->break_interval = break_interval;
+	today->score = ea_daily_compute_score(today, daily->break_interval);
 }
 
 void ea_daily_record_tick(ea_daily* daily, const ea_tick_sample* sample)
@@ -585,11 +662,12 @@ void ea_daily_record_tick(ea_daily* daily, const ea_tick_sample* sample)
 			daily->tick_accumulator = 0;
 		}
 
+		/* A tick with keyboard and mouse input counts as keyboard, so the four figures add up to the sampled ticks. */
 		if (sample->keyboard)
 		{
 			today->keyboard_ticks++;
 		}
-		if (sample->mouse)
+		else
 		{
 			today->mouse_ticks++;
 		}
@@ -615,27 +693,25 @@ void ea_daily_record_break(ea_daily* daily)
 	today->score = ea_daily_compute_score(today, daily->break_interval);
 }
 
+void ea_daily_record_break_at(ea_daily* daily, const int64_t utc)
+{
+	char date[16];
+	date_text(daily->host->local_day(daily->host->ctx, utc), date);
+	const size_t found = find_day(daily, date);
+	ea_daily_record* record = &daily->records[found != SIZE_MAX ? found : add_day(daily, date)];
+	record->break_count++;
+	record->score = ea_daily_compute_score(record, daily->break_interval);
+}
+
 void ea_daily_record_micro_pause(ea_daily* daily)
 {
 	today_record(daily)->micro_pauses++;
 }
 
-bool ea_daily_flush(ea_daily* daily, dd_arena* scratch)
-{
-	return daily_save(daily, scratch);
-}
-
-bool ea_daily_is_current_day(const ea_daily* daily)
-{
-	char today[16];
-	date_text(today_of(daily->host), today);
-	return daily->count != 0 && strcmp(daily->records[daily->count - 1].date, today) == 0;
-}
-
 const ea_daily_record* ea_daily_today(const ea_daily* daily)
 {
 	LD_CHECK(daily->count != 0);
-	return &daily->records[daily->count - 1];
+	return &daily->records[daily->today];
 }
 
 int32_t ea_daily_compute_score(const ea_daily_record* record, const int32_t break_interval)
@@ -820,23 +896,82 @@ uint64_t ea_elapsed_periods(const double now, const double previous, const doubl
 	return (uint64_t)floor((now - previous) / period);
 }
 
-/* As on Windows: input since the last sample is counted once, and as the mouse's only if the pointer moved. A locked
-   session never counts, and a failed cursor query is not misclassified as keyboard input. */
-ea_input_counts ea_classify_input(const bool last_input_changed, const bool cursor_moved,
-                                  const bool cursor_query_succeeded, const bool locked)
+ea_seen ea_input_observe(ea_input_stamp* stamp, const bool reported, const int64_t newest_ns, const int64_t margin_ns)
 {
-	ea_input_counts counts = {0, 0};
-	if (!last_input_changed || !cursor_query_succeeded || locked)
+	if (!reported)
 	{
-		return counts;
+		return EA_SEEN_UNKNOWN;
 	}
-	if (cursor_moved)
+	if (!stamp->has)
 	{
-		counts.mouse = 1;
+		stamp->has = true;
+		stamp->ns = newest_ns;
+		return EA_SEEN_UNKNOWN;
 	}
-	else
+	if (newest_ns > stamp->ns + margin_ns)
 	{
-		counts.keyboard = 1;
+		stamp->ns = newest_ns;
+		return EA_SEEN_NEW;
 	}
-	return counts;
+	return EA_SEEN_NONE;
+}
+
+void ea_input_split(ea_input_pointer* pointer, const ea_seen activity, const bool pointer_read, const int64_t x,
+                    const int64_t y, ea_seen* mouse, ea_seen* keyboard)
+{
+	/* Movement is counted only against a place the earlier sample read: none, or none now, and the input is unknown. */
+	const bool had_place = pointer->has;
+	const bool moved = had_place && pointer_read && (x != pointer->x || y != pointer->y);
+	pointer->has = pointer_read;
+	if (pointer_read)
+	{
+		pointer->x = x;
+		pointer->y = y;
+	}
+
+	*mouse = EA_SEEN_UNKNOWN;
+	*keyboard = EA_SEEN_UNKNOWN;
+	switch (activity)
+	{
+	case EA_SEEN_UNKNOWN: break;
+	case EA_SEEN_NONE:
+		*mouse = EA_SEEN_NONE;
+		*keyboard = EA_SEEN_NONE;
+		break;
+	case EA_SEEN_NEW:
+		if (had_place && pointer_read)
+		{
+			*mouse = moved ? EA_SEEN_NEW : EA_SEEN_NONE;
+			*keyboard = moved ? EA_SEEN_NONE : EA_SEEN_NEW;
+		}
+		break;
+	}
+}
+
+ea_input_sample ea_input_classify(const ea_seen mouse, const ea_seen keyboard)
+{
+	ea_input_sample sample = {0, 0, false};
+	if (mouse == EA_SEEN_UNKNOWN || keyboard == EA_SEEN_UNKNOWN)
+	{
+		return sample;
+	}
+	sample.known = true;
+	sample.mouse = mouse == EA_SEEN_NEW ? 1 : 0;
+	sample.keyboard = keyboard == EA_SEEN_NEW ? 1 : 0;
+	return sample;
+}
+
+ea_input_sample ea_input_track_step(ea_input_track* track, const ea_input_reading* read, const int64_t margin_ns)
+{
+	const ea_seen activity = ea_input_observe(&track->activity, read->reported, read->newest_ns, margin_ns);
+	ea_seen mouse = EA_SEEN_UNKNOWN;
+	ea_seen keyboard = EA_SEEN_UNKNOWN;
+	ea_input_split(&track->pointer, activity, read->reported && read->pointer_read, read->x, read->y, &mouse,
+	               &keyboard);
+	return ea_input_classify(mouse, keyboard);
+}
+
+int64_t ea_tick_unwrap(const int64_t total, const uint32_t previous, const uint32_t current)
+{
+	return total + (int64_t)(uint32_t)(current - previous);
 }

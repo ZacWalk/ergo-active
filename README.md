@@ -63,8 +63,8 @@ Visual Studio with the Desktop C++ workload (for its C compiler); `dd.ps1` finds
 `exe\ergo-active-64.exe` (Debug adds `d`) links
 [libdesktop](../libdesktop/README.md) at the revision pinned in
 `cmake\dd-dependencies.json`, or a sibling `..\libdesktop` checkout. The C
-suites (`ergo-active-usage`, `ergo-active-dashboard`) cover the rolling window,
-history and failure reporting, the dashboard's view, input and reminder policy;
+suites (`ergo-active-usage`, `ergo-active-dashboard`, `ergo-active-input`) cover the rolling window,
+history and failure reporting, the dashboard's view, the shared input model, and reminder policy;
 other tests check the embedded PerMonitorV2 manifest and the agent session.
 None shows a window, and
 `ctest --preset debug -L headless -V --no-tests=error` reruns them without

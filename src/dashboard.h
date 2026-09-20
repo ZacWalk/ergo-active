@@ -27,15 +27,6 @@ enum
 	EA_NOTICE_BYTES = 256
 };
 
-/* What the input monitor says of the time since its last sample. Unknown where the system does not report other programs'
-   input, in which case the sample is neither use nor rest. */
-typedef struct ea_input_sample
-{
-	int64_t mouse;
-	int64_t keyboard;
-	bool known;
-} ea_input_sample;
-
 /* A reminder the tray shows as a balloon: its title, its text and the tooltip it leaves behind. */
 typedef struct ea_balloon
 {
@@ -68,6 +59,9 @@ typedef struct ea_dashboard
 	int32_t urgency;
 	bool activity_known;
 	bool tray_installed;
+	bool save_due;          /* a periodic save is due: the application takes a snapshot with ea_dashboard_snapshot */
+	uint64_t save_sequence; /* the sequence of the last save made: only its outcome is applied */
+	int32_t delay_saved;    /* the break interval the settings last held */
 	char notice[EA_NOTICE_BYTES]; /* the last reminder, shown in the window where there is no tray */
 	char status[EA_NOTICE_BYTES]; /* the tray's tooltip and, with no tray, the window's title */
 	char reported[EA_REPORT_COUNT][EA_NOTICE_BYTES];
@@ -75,7 +69,7 @@ typedef struct ea_dashboard
 } ea_dashboard;
 
 /* Starts the dashboard: loads the window, the day and the break interval from the host, with stored set where the files
-   are kept. Storage errors are logged. */
+   are kept. Storage errors, and damage that was not loaded, are logged. */
 void ea_dashboard_open(ea_dashboard* d, const ea_host* host, bool stored, dd_arena* scratch);
 /* The window is attached: the timer starts from now, and a break completed while the application was closed is counted. */
 void ea_dashboard_attach(ea_dashboard* d, uint64_t now_ms);
@@ -86,7 +80,18 @@ uint64_t ea_dashboard_take_periods(ea_dashboard* d, uint64_t now_ms);
 /* One timer period, or several in a row, once the input and the lock have been read: the window is aged over the gap,
    the input recorded and the reminders decided. Balloons and status are left for the application to apply. */
 void ea_dashboard_apply(ea_dashboard* d, uint64_t periods, ea_input_sample input, bool locked);
-/* Saves the window, the day and the break interval, logging what fails. */
+/* Whether a periodic save is due. */
+bool ea_dashboard_save_due(const ea_dashboard* d);
+/* Formats the window and the day as they stand, into history and usage, which hold at least EA_HISTORY_MAX_BYTES and
+   EA_USAGE_FILE_BYTES. The save is sequenced: its outcome is applied only while it is the latest, see ea_dashboard_saved. */
+void ea_dashboard_snapshot(ea_dashboard* d, dd_slice_u8 history, dd_slice_u8 usage, ea_files* files,
+                           uint64_t* sequence);
+/* A save's outcome, as the writer published it: applied where it is the latest save made, and dropped where a later one
+   has been made, which reports its own. */
+void ea_dashboard_saved(ea_dashboard* d, const ea_outcome* outcome);
+/* Writes the break interval where it has changed since it was last written. Only the loop's thread calls it. */
+void ea_dashboard_save_delay_if_changed(ea_dashboard* d);
+/* Saves the window, the day and the break interval now, on the calling thread, logging what fails. */
 void ea_dashboard_flush(ea_dashboard* d);
 /* The dashboard is going away: it saves. */
 void ea_dashboard_close(ea_dashboard* d);

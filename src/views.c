@@ -37,7 +37,7 @@ enum
 	EA_MICRO_WIDTH = 138
 };
 
-static const char* const pie_labels[EA_PIE_SEGMENTS] = {"Keyboard", "Mouse", "Idle", "Locked", "Off"};
+static const char* const pie_labels[EA_PIE_SEGMENTS] = {"Keyboard", "Mouse", "Idle", "Locked"};
 static const int32_t axis_marks[EA_AXIS_MARKS] = {30, 60, 120, 180};
 
 static const char close_question[] =
@@ -324,21 +324,6 @@ static const ui_def dashboard_def[] = {
      .buffer = (uint32_t)offsetof(ea_dashboard_view, legend_text[3]),
      .capacity = EA_LEGEND_TEXT_BYTES,
      .style = UI_TEXT_SMALL},
-	{.kind = UI_ROW, .children = 3, .height = 18, .state = (uint32_t)offsetof(ea_dashboard_view, box[13])},
-	{.kind = UI_CANVAS,
-     .id = EA_ID_PIE_SWATCH + 4,
-     .width = 8,
-     .height = 8,
-     .state = (uint32_t)offsetof(ea_dashboard_view, swatch[4]),
-     .flags = UI_DECORATIVE},
-	{.kind = UI_SPACER, .width = 6, .state = (uint32_t)offsetof(ea_dashboard_view, spacer[15])},
-	{.kind = UI_LABEL,
-     .id = EA_ID_PIE_LABEL + 4,
-     .grow = 1,
-     .state = (uint32_t)offsetof(ea_dashboard_view, label[16]),
-     .buffer = (uint32_t)offsetof(ea_dashboard_view, legend_text[4]),
-     .capacity = EA_LEGEND_TEXT_BYTES,
-     .style = UI_TEXT_SMALL},
 
 	/* The graph's panel, a gap's width from the pie's. */
 	{.kind = UI_ROW,
@@ -366,7 +351,7 @@ static const ui_def dashboard_def[] = {
      .id = EA_ID_GRAPH_SWATCH,
      .width = 8,
      .height = 8,
-     .state = (uint32_t)offsetof(ea_dashboard_view, swatch[5]),
+     .state = (uint32_t)offsetof(ea_dashboard_view, swatch[4]),
      .flags = UI_DECORATIVE},
 	{.kind = UI_SPACER, .width = 4, .state = (uint32_t)offsetof(ea_dashboard_view, spacer[18])},
 	{.kind = UI_LABEL,
@@ -378,7 +363,7 @@ static const ui_def dashboard_def[] = {
      .id = EA_ID_GRAPH_SWATCH + 1,
      .width = 8,
      .height = 8,
-     .state = (uint32_t)offsetof(ea_dashboard_view, swatch[6]),
+     .state = (uint32_t)offsetof(ea_dashboard_view, swatch[5]),
      .flags = UI_DECORATIVE},
 	{.kind = UI_SPACER, .width = 4, .state = (uint32_t)offsetof(ea_dashboard_view, spacer[20])},
 	{.kind = UI_LABEL,
@@ -390,7 +375,7 @@ static const ui_def dashboard_def[] = {
      .id = EA_ID_GRAPH_SWATCH + 2,
      .width = 8,
      .height = 8,
-     .state = (uint32_t)offsetof(ea_dashboard_view, swatch[7]),
+     .state = (uint32_t)offsetof(ea_dashboard_view, swatch[6]),
      .flags = UI_DECORATIVE},
 	{.kind = UI_SPACER, .width = 4, .state = (uint32_t)offsetof(ea_dashboard_view, spacer[22])},
 	{.kind = UI_LABEL,
@@ -602,17 +587,16 @@ void ea_ask_close(void)
 
 /* ---- What it shows ------------------------------------------------------------------------------------------------- */
 
+/* The pie is today's sampled periods: each sampled period is in exactly one of the four segments, so their sum is the
+   denominator, and the shares add up to 100 once any period is sampled. */
 void ea_pie_figures(const ea_dashboard* d, float* segments, int32_t* percents)
 {
 	const ea_daily_record* today = ea_daily_today(&d->daily);
-	const int32_t off = EA_MAX_USES - today->keyboard_ticks - today->mouse_ticks - today->idle_ticks -
-	                    today->locked_ticks;
 	float total = 0.0f;
 	segments[0] = (float)today->keyboard_ticks;
 	segments[1] = (float)today->mouse_ticks;
 	segments[2] = (float)today->idle_ticks;
 	segments[3] = (float)today->locked_ticks;
-	segments[4] = off > 0 ? (float)off : 0.0f;
 	for (int32_t i = 0; i < EA_PIE_SEGMENTS; ++i)
 	{
 		total += segments[i];
@@ -690,8 +674,8 @@ void ea_views_sync(void)
 	}
 	(void)snprintf(v->pie_name, sizeof v->pie_name,
 	               "Today's activity: Keyboard %" PRId32 "%%, Mouse %" PRId32 "%%, Idle %" PRId32 "%%, Locked %" PRId32
-	               "%%, Off %" PRId32 "%%",
-	               percents[0], percents[1], percents[2], percents[3], percents[4]);
+	               "%%",
+	               percents[0], percents[1], percents[2], percents[3]);
 	(void)snprintf(v->micro_text, sizeof v->micro_text, "%" PRId32 " micro-pause%s", today->micro_pauses,
 	               today->micro_pauses == 1 ? "" : "s");
 
@@ -765,8 +749,10 @@ static void paint_ring(ea_app* a, const ui_paint_event* paint)
 	const int32_t height = r.bottom - r.top;
 	const int32_t size = width < height ? width : height;
 	const ea_rgb colors[EA_PIE_SEGMENTS] = {
-		ea_colors[EA_COLOR_ACCENT], ea_colors[EA_COLOR_MOUSE],   ea_colors[EA_COLOR_GREEN],
-		ea_colors[EA_COLOR_YELLOW], ea_colors[EA_COLOR_PIE_OFF],
+		ea_colors[EA_COLOR_ACCENT],
+		ea_colors[EA_COLOR_MOUSE],
+		ea_colors[EA_COLOR_GREEN],
+		ea_colors[EA_COLOR_YELLOW],
 	};
 	float segments[EA_PIE_SEGMENTS];
 	int32_t percents[EA_PIE_SEGMENTS];
@@ -820,18 +806,18 @@ static void paint_graph(ea_app* a, const ui_paint_event* paint)
 	for (int32_t i = 0; i < EA_AXIS_MARKS; ++i)
 	{
 		const int32_t x = plot.right -
-		                  (int32_t)((int64_t)axis_marks[i] * EA_TICKS_PER_MINUTE * width / (int64_t)EA_MAX_USES);
+		                  (int32_t)((int64_t)axis_marks[i] * EA_TICKS_PER_MINUTE * width / (int64_t)EA_WINDOW_TICKS);
 		const ld_rect tick = {x, plot.bottom, x + tick_width, plot.bottom + scaled(paint->scale, EA_TICK_HEIGHT)};
 		draw_list_fill_rect(paint->rec, tick, axis);
 	}
 }
 
-/* A legend's swatch: its segment's colour; Off's is hollow, since nothing is drawn for that segment. */
+/* A legend's swatch: its segment's colour. */
 static void paint_swatch(const uint32_t id, const ui_paint_event* paint)
 {
 	static const int32_t colors[EA_PIE_SEGMENTS + EA_GRAPH_LEGEND] = {
-		EA_COLOR_ACCENT,   EA_COLOR_MOUSE,  EA_COLOR_GREEN, EA_COLOR_YELLOW,
-		EA_COLOR_DIM_TEXT, EA_COLOR_ACCENT, EA_COLOR_MOUSE, EA_COLOR_BREAK_BAND,
+		EA_COLOR_ACCENT, EA_COLOR_MOUSE, EA_COLOR_GREEN,      EA_COLOR_YELLOW,
+		EA_COLOR_ACCENT, EA_COLOR_MOUSE, EA_COLOR_BREAK_BAND,
 	};
 	uint32_t index;
 	if (id >= EA_ID_PIE_SWATCH && id < EA_ID_PIE_SWATCH + EA_PIE_SEGMENTS)
@@ -844,11 +830,6 @@ static void paint_swatch(const uint32_t id, const ui_paint_event* paint)
 	}
 	else
 	{
-		return;
-	}
-	if (index == EA_PIE_SEGMENTS - 1)
-	{
-		draw_list_stroke_rect(paint->rec, paint->pixels, 1, colour_of(ea_colors[colors[index]]));
 		return;
 	}
 	draw_list_fill_rect(paint->rec, paint->pixels, colour_of(ea_colors[colors[index]]));
@@ -938,6 +919,11 @@ uint32_t ea_dashboard_heard(void* ctx, ui_view* view, const ui_event* e, ui_repl
 		if (e->in.posted.token == EA_POST_TRAY)
 		{
 			ea_tray_heard(e->in.posted.payload);
+			return UI_DONE;
+		}
+		if (e->in.posted.token == EA_POST_SAVED)
+		{
+			ea_saved_heard(e->in.posted.payload);
 			return UI_DONE;
 		}
 		return UI_DEFAULT;

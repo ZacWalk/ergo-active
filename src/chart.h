@@ -32,7 +32,6 @@ enum ea_color
 	EA_COLOR_YELLOW,
 	EA_COLOR_RED,
 	EA_COLOR_MOUSE,
-	EA_COLOR_PIE_OFF,
 	EA_COLOR_BREAK_BAND,
 	EA_COLOR_COUNT
 };
@@ -47,8 +46,8 @@ ea_rgb ea_color_blend(ea_rgb a, ea_rgb b, float t);
 bool ea_chart_graph(const ea_tick* uses, const uint8_t* break_markers, int32_t width, int32_t height, dd_arena* arena,
                     dd_image_view* out);
 
-/* Today's pie of count segments in colors, a square of size pixels with a transparent ground, BGRA8 in arena. False where it
-   is too small to draw. */
+/* Today's pie of count segments in colors, a square of size pixels with a transparent ground, BGRA8 in arena. A
+   segment without a share is not drawn, and with no share at all the ring is grey. False where it is too small to draw. */
 bool ea_chart_pie(const float* segments, const ea_rgb* colors, size_t count, int32_t size, dd_arena* arena,
                   dd_image_view* out);
 

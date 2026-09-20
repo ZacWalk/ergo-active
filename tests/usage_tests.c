@@ -1,6 +1,7 @@
 /* usage_tests.c - behavioural checks for the rolling activity window and the daily statistics in model.h. No window and no
    real file is touched: the files, the clock and the day are in memory. */
 
+#include "chart.h"
 #include "ergo-active_tests.h"
 #include "memory_host.h"
 #include "model.h"
@@ -8,6 +9,7 @@
 #include "dd.h"
 #include "dd_test.h"
 
+#include <stdio.h>
 #include <string.h>
 
 enum
@@ -58,6 +60,29 @@ static void put_stored(const size_t offset, const uint64_t value, const size_t b
 	{
 		store.usage[offset + i] = (uint8_t)(value >> (8 * i));
 	}
+}
+
+/* Saves the window and the days as the dashboard does: formatted into scratch, then published, history.csv first. */
+static void publish_both(const ea_usage* usage, const ea_daily* daily, ea_outcome* outcome)
+{
+	const dd_arena_mark mark = dd_arena_save(&scratch);
+	const dd_slice_u8 history = dd_arena_bytes(&scratch, EA_HISTORY_MAX_BYTES);
+	const dd_slice_u8 window = dd_arena_bytes(&scratch, EA_USAGE_FILE_BYTES);
+	ea_files files;
+	files.history = dd_view_u8_make(history.p, ea_daily_format(daily, history));
+	files.usage = dd_view_u8_make(window.p, ea_usage_format(usage, window));
+	files.history_stored = daily->stored;
+	files.usage_stored = usage->stored;
+	ea_publish(&host, &files, 0, outcome);
+	dd_arena_restore(&scratch, mark);
+}
+
+/* Saves the window alone: the days are not stored, so history.csv is not written. */
+static void publish_window(const ea_usage* usage)
+{
+	static ea_daily unstored;
+	ea_outcome outcome;
+	publish_both(usage, &unstored, &outcome);
 }
 
 /* Time the timer never saw. */
@@ -175,7 +200,6 @@ static void test_a_new_day_opens_with_its_score(dd_test* t)
 	today = ea_daily_today(&stats);
 	DD_EXPECT_EQ_I64(t, 100, today->score);
 	DD_EXPECT_EQ_I64(t, ea_daily_compute_score(today, 0), today->score);
-	DD_EXPECT(t, ea_daily_is_current_day(&stats));
 	DD_EXPECT(t, strcmp(today->date, "2026-03-04") == 0);
 	done();
 }
@@ -247,21 +271,21 @@ static void test_a_damaged_window_file_is_not_loaded(dd_test* t)
 	work(&usage, 5);
 
 	/* a negative use: the window starts empty */
-	(void)ea_usage_flush(&usage, &scratch);
+	publish_window(&usage);
 	put_stored(USAGE_FIRST_USE, UINT64_MAX, 8);
 	ea_usage_open(&reopened, &host, true, &scratch);
 	DD_EXPECT_EQ_I64(t, 0, ea_usage_last_break_minutes(&reopened));
 	DD_EXPECT_EQ_I64(t, 0, reopened.uses[1].mouse);
 
 	/* a negative count since the last break: likewise */
-	(void)ea_usage_flush(&usage, &scratch);
+	publish_window(&usage);
 	put_stored(USAGE_LAST_BREAK, UINT32_MAX, 4);
 	ea_usage_open(&reopened, &host, true, &scratch);
 	DD_EXPECT_EQ_I64(t, 0, ea_usage_last_break_minutes(&reopened));
 	DD_EXPECT_EQ_I64(t, 0, reopened.uses[1].mouse);
 
 	/* the largest counts load, and a step leaves them at their largest */
-	(void)ea_usage_flush(&usage, &scratch);
+	publish_window(&usage);
 	put_stored(USAGE_LAST_BREAK, INT32_MAX, 4);
 	ea_usage_open(&reopened, &host, true, &scratch);
 	DD_EXPECT_EQ_I64(t, 1, reopened.uses[1].mouse);
@@ -284,19 +308,20 @@ static void test_storage_round_trip(dd_test* t)
 	static ea_daily reopened_stats;
 	static ea_usage failed_usage;
 	static ea_daily failed_stats;
+	static ea_outcome outcome;
 	const ea_tick_sample typed = {.keyboard = true, .stretch_minutes = 1, .break_interval = 50};
 	int32_t writes;
 	begin(t);
 	ea_usage_open(&usage, &host, true, &scratch);
 	work(&usage, 5);
-	(void)ea_usage_flush(&usage, &scratch);
 
 	ea_daily_open(&stats, &host, true, &scratch);
 	for (int32_t i = 0; i < EA_TICKS_PER_MINUTE; ++i)
 	{
 		ea_daily_record_tick(&stats, &typed);
 	}
-	(void)ea_daily_flush(&stats, &scratch);
+	publish_both(&usage, &stats, &outcome);
+	DD_EXPECT(t, outcome.history_status == DD_OK && outcome.usage_status == DD_OK && outcome.usage_attempted);
 
 	/* the rolling activity window and the daily statistics survive a storage round trip */
 	ea_usage_open(&reopened_usage, &host, true, &scratch);
@@ -305,12 +330,12 @@ static void test_storage_round_trip(dd_test* t)
 	DD_EXPECT_EQ_I64(t, 1, ea_daily_today(&reopened_stats)->active_minutes);
 	DD_EXPECT_EQ_I64(t, EA_TICKS_PER_MINUTE, ea_daily_today(&reopened_stats)->keyboard_ticks);
 
-	/* a publication failure is returned and retained for notification */
+	/* a publication failure is returned for history.csv, and usage.dat is not attempted after it */
 	store.fail_writes = true;
-	DD_EXPECT(t, !ea_usage_flush(&usage, &scratch));
-	DD_EXPECT(t, strcmp(usage.error, "test publication failure") == 0);
-	DD_EXPECT(t, !ea_daily_flush(&stats, &scratch));
-	DD_EXPECT(t, strcmp(stats.error, "test publication failure") == 0);
+	publish_both(&usage, &stats, &outcome);
+	DD_EXPECT(t, outcome.history_status != DD_OK);
+	DD_EXPECT(t, strcmp(outcome.history_error, "test publication failure") == 0);
+	DD_EXPECT(t, !outcome.usage_attempted);
 	store.fail_writes = false;
 
 	/* a read failure other than a missing file is retained for the startup notice */
@@ -325,8 +350,8 @@ static void test_storage_round_trip(dd_test* t)
 	writes = store.file_writes;
 	work(&failed_usage, 1);
 	ea_daily_record_tick(&failed_stats, &typed);
-	DD_EXPECT(t, ea_usage_flush(&failed_usage, &scratch));
-	DD_EXPECT(t, ea_daily_flush(&failed_stats, &scratch));
+	publish_both(&failed_usage, &failed_stats, &outcome);
+	DD_EXPECT(t, outcome.history_status == DD_OK && outcome.usage_status == DD_OK && !outcome.usage_attempted);
 	DD_EXPECT_EQ_I64(t, writes, store.file_writes);
 	ea_usage_open(&reopened_usage, &host, true, &scratch);
 	DD_EXPECT_EQ_I64(t, 5, ea_usage_last_break_minutes(&reopened_usage));
@@ -335,7 +360,195 @@ static void test_storage_round_trip(dd_test* t)
 	done();
 }
 
+/* The 20-20-20 rule: a twenty-minute mark is due until shown, wherever the stretch passes it, and a break starts the
+   marks again. */
+static void test_an_eye_mark_stays_due_until_shown(dd_test* t)
+{
+	static ea_usage usage;
+	begin(t);
+	ea_usage_open(&usage, &host, false, &scratch);
+	work(&usage, 19);
+	(void)ea_usage_step(&usage, 1, 0);
+	DD_EXPECT(t, !ea_usage_should_show_eye_reminder(&usage));
+	/* a gap passes the mark; the mark is still due once the input is active again */
+	(void)ea_usage_age(&usage, EA_TICKS_PER_MINUTE);
+	work(&usage, 1);
+	DD_EXPECT(t, ea_usage_should_show_eye_reminder(&usage));
+	work(&usage, 1);
+	DD_EXPECT(t, ea_usage_should_show_eye_reminder(&usage));
+	ea_usage_eye_reminder_shown(&usage);
+	DD_EXPECT(t, !ea_usage_should_show_eye_reminder(&usage));
+	work(&usage, 17);
+	DD_EXPECT(t, !ea_usage_should_show_eye_reminder(&usage));
+	work(&usage, 1);
+	DD_EXPECT(t, ea_usage_should_show_eye_reminder(&usage));
+	/* a break clears what was due */
+	(void)ea_usage_age(&usage, EA_THREE_MINUTES);
+	work(&usage, 1);
+	DD_EXPECT(t, !ea_usage_should_show_eye_reminder(&usage));
+	done();
+}
+
+/* A break that completes within a gap reports the ticks after the tick that completed it, which places it in time. */
+static void test_a_gap_reports_the_ticks_after_its_break(dd_test* t)
+{
+	static ea_usage usage;
+	ea_step_events gap;
+	begin(t);
+	ea_usage_open(&usage, &host, false, &scratch);
+	work(&usage, 1);
+	gap = ea_usage_age(&usage, 2 * EA_TICKS_PER_MINUTE);
+	DD_EXPECT(t, !gap.break_completed);
+	/* twelve idle ticks are already the run; the sixth tick of this gap makes it a break */
+	gap = ea_usage_age(&usage, EA_THREE_MINUTES);
+	DD_EXPECT(t, gap.break_completed);
+	DD_EXPECT_EQ_I64(t, EA_THREE_MINUTES - 6, gap.ticks_after_break);
+	done();
+}
+
+/* A clock set back to a day the history already holds takes that day's record up again, so no day is repeated. */
+static void test_a_clock_set_back_takes_up_the_days_record(dd_test* t)
+{
+	static ea_daily stats;
+	const ea_tick_sample typed = {.keyboard = true, .stretch_minutes = 1, .break_interval = 50};
+	const int64_t day = INT64_C(864000000000);
+	bool distinct = true;
+	begin(t);
+	ea_daily_open(&stats, &host, true, &scratch);
+	ea_daily_record_tick(&stats, &typed);
+	store.now = memory_default_now - day;
+	ea_daily_record_tick(&stats, &typed);
+	DD_EXPECT_EQ_I64(t, 2, (int64_t)stats.count);
+
+	store.now = memory_default_now;
+	ea_daily_record_tick(&stats, &typed);
+	DD_EXPECT_EQ_I64(t, 2, (int64_t)stats.count);
+	DD_EXPECT(t, strcmp(ea_daily_today(&stats)->date, "2026-03-04") == 0);
+	DD_EXPECT_EQ_I64(t, 2, ea_daily_today(&stats)->keyboard_ticks);
+
+	store.now = memory_default_now + day;
+	ea_daily_roll(&stats);
+	DD_EXPECT_EQ_I64(t, 3, (int64_t)stats.count);
+	for (size_t i = 0; i < stats.count; ++i)
+	{
+		for (size_t j = i + 1; j < stats.count; ++j)
+		{
+			distinct = distinct && strcmp(stats.records[i].date, stats.records[j].date) != 0;
+		}
+	}
+	DD_EXPECT(t, distinct);
+	done();
+}
+
+/* A row that repeats a day the history holds, or is damaged, is not loaded, and is counted so that the application logs it. */
+static void test_a_repeated_or_damaged_row_is_counted(dd_test* t)
+{
+	static ea_daily stats;
+	static const char text[] =
+		"date,active_minutes,break_count,longest_stretch,score,keyboard_ticks,mouse_ticks,idle_ticks,"
+		"locked_ticks,micro_pauses\n"
+		"2026-03-03,1,0,1,100,1,0,0,0,0\n"
+		"2026-03-03,2,0,1,100,2,0,0,0,0\n"
+		"garbage\n"
+		"2026-03-04,3,0,1,100,3,0,0,0,0\n";
+	begin(t);
+	memcpy(store.history, text, sizeof text - 1);
+	store.history_len = sizeof text - 1;
+	store.has_history = true;
+	ea_daily_open(&stats, &host, true, &scratch);
+	DD_EXPECT_EQ_I64(t, 2, (int64_t)stats.count);
+	DD_EXPECT_EQ_I64(t, 2, stats.skipped);
+	DD_EXPECT_EQ_I64(t, 3, ea_daily_today(&stats)->active_minutes);
+	done();
+}
+
+/* A new day opened on a full history takes the place of the oldest day, and of no other. */
+static void test_a_full_history_gives_up_its_oldest_day(dd_test* t)
+{
+	static ea_daily stats;
+	int32_t len;
+	begin(t);
+	len = snprintf((char*)store.history, sizeof store.history,
+	               "date,active_minutes,break_count,longest_stretch,score,keyboard_ticks,mouse_ticks,idle_ticks,"
+	               "locked_ticks,micro_pauses\n");
+	for (int32_t day = 1; day <= EA_MAX_HISTORY; ++day)
+	{
+		len += snprintf((char*)store.history + len, sizeof store.history - (size_t)len,
+		                "2026-01-%02d,%d,0,1,100,1,0,0,0,0\n", (int)day, (int)day);
+	}
+	store.history_len = (size_t)len;
+	store.has_history = true;
+	ea_daily_open(&stats, &host, true, &scratch);
+	DD_EXPECT_EQ_I64(t, EA_MAX_HISTORY, (int64_t)stats.count);
+	DD_EXPECT(t, strcmp(stats.records[0].date, "2026-01-02") == 0);
+	DD_EXPECT(t, strcmp(stats.records[EA_MAX_HISTORY - 2].date, "2026-01-30") == 0);
+	DD_EXPECT(t, strcmp(ea_daily_today(&stats)->date, "2026-03-04") == 0);
+	done();
+}
+
+/* Pixels of a colour, allowing for the few steps the ring is lightened by towards its rim. */
+static size_t pixels_near(const dd_image_view* image, const ea_rgb want)
+{
+	size_t near = 0;
+	for (int32_t y = 0; y < image->height; ++y)
+	{
+		const uint8_t* row = image->pixels + y * image->stride;
+		for (int32_t x = 0; x < image->width; ++x)
+		{
+			const uint8_t* p = row + (size_t)x * 4;
+			if (p[3] == 255 && abs(p[0] - want.b) <= 16 && abs(p[1] - want.g) <= 16 && abs(p[2] - want.r) <= 16)
+			{
+				++near;
+			}
+		}
+	}
+	return near;
+}
+
+/* The pie never draws a segment that has no share, whatever rounding leaves, nor any in a day with nothing in it. */
+static void test_the_pie_draws_only_segments_with_a_share(dd_test* t)
+{
+	static const ea_rgb colors[4] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 0}};
+	static const float empty[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+	static const float thirds[4] = {1.0f, 1.0f, 1.0f, 0.0f};
+	dd_image_view image;
+	begin(t);
+	if (DD_EXPECT(t, ea_chart_pie(empty, colors, 4, 100, &scratch, &image)))
+	{
+		DD_EXPECT_EQ_U64(t, 0, pixels_near(&image, colors[3]));
+	}
+	if (DD_EXPECT(t, ea_chart_pie(thirds, colors, 4, 100, &scratch, &image)))
+	{
+		DD_EXPECT(t, pixels_near(&image, colors[0]) != 0);
+		DD_EXPECT_EQ_U64(t, 0, pixels_near(&image, colors[3]));
+	}
+	done();
+}
+
+/* A break counts once, on the local day it completed in, which may be the day before today's. */
+static void test_a_break_counts_on_the_day_it_completed(dd_test* t)
+{
+	static ea_daily stats;
+	begin(t);
+	ea_daily_open(&stats, &host, false, &scratch);
+	ea_daily_record_break_at(&stats, memory_default_now - (INT64_C(12) * 60 * 60 + 1) * TEST_UNITS_PER_SECOND);
+	DD_EXPECT_EQ_I64(t, 2, (int64_t)stats.count);
+	DD_EXPECT_EQ_I64(t, 0, ea_daily_today(&stats)->break_count);
+	DD_EXPECT_EQ_I64(t, 1, stats.records[1].break_count);
+	ea_daily_record_break_at(&stats, memory_default_now);
+	DD_EXPECT_EQ_I64(t, 1, ea_daily_today(&stats)->break_count);
+	DD_EXPECT_EQ_I64(t, 1, stats.records[1].break_count);
+	done();
+}
+
 static const dd_test_case cases[] = {
+	{"a_gap_reports_the_ticks_after_its_break", test_a_gap_reports_the_ticks_after_its_break},
+	{"a_clock_set_back_takes_up_the_days_record", test_a_clock_set_back_takes_up_the_days_record},
+	{"a_repeated_or_damaged_row_is_counted", test_a_repeated_or_damaged_row_is_counted},
+	{"a_full_history_gives_up_its_oldest_day", test_a_full_history_gives_up_its_oldest_day},
+	{"the_pie_draws_only_segments_with_a_share", test_the_pie_draws_only_segments_with_a_share},
+	{"a_break_counts_on_the_day_it_completed", test_a_break_counts_on_the_day_it_completed},
+	{"an_eye_mark_stays_due_until_shown", test_an_eye_mark_stays_due_until_shown},
 	{"gaps_count_as_time_away", test_gaps_count_as_time_away},
 	{"a_break_can_straddle_a_gap", test_a_break_can_straddle_a_gap},
 	{"long_gaps", test_long_gaps},

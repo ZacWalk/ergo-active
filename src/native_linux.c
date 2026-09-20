@@ -33,6 +33,12 @@ typedef Bool (*query_pointer_fn)(Display*, Window, Window*, Window*, int*, int*,
 typedef Bool (*query_extension_fn)(Display*, int*, int*);
 typedef Status (*query_info_fn)(Display*, Drawable, XScreenSaverInfo*);
 
+/* A second report of the same input within this much is jitter, not new input. */
+enum
+{
+	EA_NATIVE_JITTER_NS = 20000000
+};
+
 static struct
 {
 	void* xlib;
@@ -46,11 +52,7 @@ static struct
 	Display* display;
 	Window root;
 	bool open;
-	bool has_last_input;
-	int64_t last_input_ns;
-	int pointer_x;
-	int pointer_y;
-	bool has_pointer;
+	ea_input_track track;
 } x11;
 
 static void* symbol_of(void* library, const char* name)
@@ -199,14 +201,13 @@ bool ea_native_input_open(void)
 	{
 		return false;
 	}
+	/* The pointer's place now is the baseline the first input is compared with. */
 	int x = 0;
 	int y = 0;
-	if (x11_pointer(&x, &y))
-	{
-		x11.pointer_x = x;
-		x11.pointer_y = y;
-		x11.has_pointer = true;
-	}
+	const bool pointer_read = x11_pointer(&x, &y);
+	ea_seen mouse = EA_SEEN_UNKNOWN;
+	ea_seen keyboard = EA_SEEN_UNKNOWN;
+	ea_input_split(&x11.track.pointer, EA_SEEN_UNKNOWN, pointer_read, x, y, &mouse, &keyboard);
 	return true;
 #else
 	return false;
@@ -220,47 +221,29 @@ void ea_native_input_close(void)
 #endif
 }
 
+/* The server's idle time is one account of input: a failed read is unknown, and drops the pointer's place. */
 ea_input_sample ea_native_input_sample(void)
 {
-	ea_input_sample sample = {0, 0, false};
 #ifdef EA_NATIVE_X11
 	uint64_t idle_ms = 0;
 	bool saver_on = false;
-	if (!x11_idle(&idle_ms, &saver_on))
-	{
-		return sample;
-	}
-
-	/* When the server last saw input, on this process's clock: now, less how long it has been idle. */
-	const int64_t latest = (int64_t)sys_monotonic_ns() - (int64_t)(idle_ms * 1000000u);
-	const bool had_previous = x11.has_last_input;
-	const int64_t previous = x11.last_input_ns;
-	x11.has_last_input = true;
-	x11.last_input_ns = latest;
-	sample.known = true;
-
-	/* As on Windows, input since the last sample is counted once, and as the mouse's only if the pointer moved. */
-	const int64_t margin = 20000000;
-	if (!had_previous || latest <= previous + margin)
-	{
-		return sample;
-	}
-
+	ea_input_reading read;
 	int x = 0;
 	int y = 0;
-	const bool pointer = x11_pointer(&x, &y);
-	const bool moved = pointer && x11.has_pointer && (x != x11.pointer_x || y != x11.pointer_y);
-	if (pointer)
+	memset(&read, 0, sizeof read);
+	read.reported = x11_idle(&idle_ms, &saver_on);
+	/* When the server last saw input, on this process's clock: now, less how long it has been idle. */
+	if (read.reported)
 	{
-		x11.pointer_x = x;
-		x11.pointer_y = y;
-		x11.has_pointer = true;
+		read.newest_ns = (int64_t)sys_monotonic_ns() - (int64_t)(idle_ms * 1000000u);
+		read.pointer_read = x11_pointer(&x, &y);
+		read.x = x;
+		read.y = y;
 	}
-	const ea_input_counts counts = ea_classify_input(true, moved, pointer, false);
-	sample.mouse = counts.mouse;
-	sample.keyboard = counts.keyboard;
+	return ea_input_track_step(&x11.track, &read, EA_NATIVE_JITTER_NS);
+#else
+	return (ea_input_sample){0, 0, false};
 #endif
-	return sample;
 }
 
 bool ea_native_screen_locked(void)

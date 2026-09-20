@@ -9,13 +9,17 @@
 #include "ergo-active_tests.h"
 #include "memory_host.h"
 #include "model.h"
+#include "saver.h"
 #include "services.h"
 
 #include "dd.h"
 #include "dd_test.h"
 #include "libdesktop/base/view.h"
+#include "libdesktop/sys/atomic.h"
 #include "libdesktop/sys/file.h"
+#include "libdesktop/sys/heap.h"
 #include "libdesktop/sys/path.h"
+#include "libdesktop/sys/thread.h"
 #include "libdesktop/sys/time.h"
 #include "libdesktop/ui.h"
 
@@ -30,10 +34,14 @@ enum
 
 static const ea_input_sample idle_known = {.known = true};
 static const ea_input_sample typing = {.keyboard = 1, .known = true};
+static const ea_input_sample mouse_only = {.mouse = 1, .known = true};
+static const ea_input_sample both = {.keyboard = 1, .mouse = 1, .known = true};
 static const ea_input_sample unknown = {.known = false};
 
 static memory_store store;
 static ea_host host;
+/* The clock the timer's callbacks are read at: a callback at ms is at clock_base plus ms, in the system's time units. */
+static int64_t clock_base;
 
 /* A clean store, and the dashboard opened over it with the application's scratch arena, taken from the test's
    allocator; done gives it back. */
@@ -68,6 +76,46 @@ static void timer_at(ea_app* a, const uint64_t now_ms, const ea_input_sample inp
 	{
 		ea_dashboard_apply(&a->dashboard, periods, input, locked);
 	}
+}
+
+/* The same callback, with the clock the dashboard reads moved to the instant it is at. */
+static void timer_clock_at(ea_app* a, const uint64_t now_ms, const ea_input_sample input, const bool locked)
+{
+	store.now = clock_base + (int64_t)now_ms * 10000;
+	timer_at(a, now_ms, input, locked);
+}
+
+/* count timer periods of input, the first a period after from; returns the time of the last. */
+static uint64_t feed(ea_app* a, const uint64_t from, const int32_t count, const ea_input_sample input,
+                     const bool locked)
+{
+	uint64_t now = from;
+	for (int32_t i = 0; i < count; ++i)
+	{
+		now += EA_PERIOD_MS;
+		timer_clock_at(a, now, input, locked);
+	}
+	return now;
+}
+
+/* The instant of a local time on 2026-03-04, the day memory_default_now is on, in the system's time units. */
+static int64_t day_at(const int32_t hour, const int32_t minute)
+{
+	return memory_default_now + ((int64_t)hour * 60 + minute - 12 * 60) * 60 * 10000000;
+}
+
+/* A dashboard opened over a clean store whose clock stands at base, with the clock tied to the timer's callbacks. */
+static ea_app* open_at(dd_test* t, const bool stored, const int64_t base)
+{
+	ea_app* a = ea_app_state();
+	memset(&store, 0, sizeof store);
+	store.now = base;
+	clock_base = base;
+	host = memory_host(&store);
+	dd_arena_init_growable(&a->scratch, t->alloc, 0);
+	ea_dashboard_open(&a->dashboard, &host, stored, &a->scratch);
+	ea_dashboard_attach(&a->dashboard, 0);
+	return a;
 }
 
 static const ea_daily_record* today(const ea_app* a)
@@ -401,12 +449,6 @@ static void test_delay_editor(dd_test* t)
 
 static void test_event_and_reminder_policy(dd_test* t)
 {
-	/* cursor movement is the mouse; changed input without it is the keyboard; a locked session and a failed cursor
-	   query are neither */
-	DD_EXPECT_EQ_I64(t, 1, ea_classify_input(true, true, true, false).mouse);
-	DD_EXPECT_EQ_I64(t, 1, ea_classify_input(true, false, true, false).keyboard);
-	DD_EXPECT_EQ_I64(t, 0, ea_classify_input(true, true, true, true).mouse);
-	DD_EXPECT_EQ_I64(t, 0, ea_classify_input(true, true, false, false).keyboard);
 	/* a late timer reports the periods it missed, and an early one ages nothing */
 	DD_EXPECT_EQ_I64(t, 2, (int64_t)ea_elapsed_periods(30.0, 10.0, 10.0));
 	DD_EXPECT_EQ_I64(t, 0, (int64_t)ea_elapsed_periods(10.0, 10.0, 10.0));
@@ -430,9 +472,10 @@ static void test_ui_render_and_edit_model(dd_test* t)
 	DD_EXPECT(t, shows(v, "ergo-active"));
 	DD_EXPECT(t, shows(v, "ACTIVE TODAY"));
 	DD_EXPECT(t, shows(v, "Keyboard") && shows(v, "Mouse") && shows(v, "Break"));
-	/* the pie's legend, and the figures it names for a screen reader */
-	DD_EXPECT(t, shows(v, "Off 100%"));
-	DD_EXPECT(t, contains_c(v->pie_name, "Idle 0%, Locked 0%, Off 100%"));
+	/* the pie's legend, and the figures it names for a screen reader: a fresh day has no sampled periods, so no share */
+	DD_EXPECT(t, shows(v, "Locked 0%"));
+	DD_EXPECT(t, contains_c(v->pie_name, "Idle 0%, Locked 0%"));
+	DD_EXPECT(t, !shows(v, "Off"));
 	/* the break interval's value in its edit box */
 	DD_EXPECT_STR(t, "50", text_of(v, EA_ID_EDIT));
 	DD_EXPECT_EQ_I64(t, 50, (int64_t)v->slider.value);
@@ -475,22 +518,173 @@ static void test_frame_teardown_flushes(dd_test* t)
 }
 
 /* regression: a store's failure is logged once while it persists, and again after that store has saved, so the log shows
-   each outage a user has had rather than only the first */
+   each outage a user has had rather than only the first. usage.dat is not written while history.csv fails. */
 static void test_a_recovered_failure_is_logged_again(dd_test* t)
 {
 	ea_app* a = open_dashboard(t, true);
 	store.fail_writes = true;
 	ea_dashboard_flush(&a->dashboard);
-	DD_EXPECT_EQ_I64(t, 2, store.log_lines); /* usage and history */
+	DD_EXPECT_EQ_I64(t, 1, store.log_lines); /* history; usage.dat waits for it */
 	ea_dashboard_flush(&a->dashboard);
-	DD_EXPECT_EQ_I64(t, 2, store.log_lines);
+	DD_EXPECT_EQ_I64(t, 1, store.log_lines);
 
 	store.fail_writes = false;
 	ea_dashboard_flush(&a->dashboard);
 	store.fail_writes = true;
 	ea_dashboard_flush(&a->dashboard);
-	DD_EXPECT_EQ_I64(t, 4, store.log_lines);
+	DD_EXPECT_EQ_I64(t, 2, store.log_lines);
+
+	/* usage.dat's own failure, after history.csv has saved */
 	store.fail_writes = false;
+	store.fail_usage = true;
+	ea_dashboard_flush(&a->dashboard);
+	DD_EXPECT_EQ_I64(t, 3, store.log_lines);
+	DD_EXPECT(t, contains_c(store.last_log, "usage"));
+	store.fail_usage = false;
+	done(a);
+}
+
+/* regression: a save that stops after history.csv counts a break neither twice nor not at all. The break the days count
+   completed between the two files' saves; on the next start the time since usage.dat was saved is not taken as time away
+   again, so the break is not reported a second time. */
+static void test_a_torn_save_does_not_count_a_break_twice(dd_test* t)
+{
+	ea_app* a = open_dashboard(t, true);
+	for (int32_t tick = 1; tick <= 5; ++tick)
+	{
+		timer_at(a, (uint64_t)tick * EA_PERIOD_MS, typing, false);
+	}
+	for (int32_t tick = 6; tick <= 10; ++tick)
+	{
+		timer_at(a, (uint64_t)tick * EA_PERIOD_MS, idle_known, false);
+	}
+	ea_dashboard_flush(&a->dashboard); /* both files: five idle ticks, no break yet */
+	for (int32_t tick = 11; tick <= 10 + EA_THREE_MINUTES - 5; ++tick)
+	{
+		timer_at(a, (uint64_t)tick * EA_PERIOD_MS, idle_known, false);
+	}
+	DD_EXPECT_EQ_I64(t, 1, today(a)->break_count);
+	store.fail_usage = true;
+	ea_dashboard_flush(&a->dashboard); /* history.csv holds the break; usage.dat does not follow */
+	store.fail_usage = false;
+
+	/* restarted thirty seconds after history.csv, which was saved 130 seconds after usage.dat */
+	store.history_age = 30;
+	store.usage_age = 30 + 130;
+	ea_dashboard_open(&a->dashboard, &host, true, &a->scratch);
+	ea_dashboard_attach(&a->dashboard, 0);
+	DD_EXPECT_EQ_I64(t, 1, today(a)->break_count);
+	/* the window has moved on by the whole time since usage.dat was saved: the last typed tick is sixteen further back */
+	DD_EXPECT_EQ_I64(t, 1, a->dashboard.usage.uses[5 + 16].keyboard);
+	DD_EXPECT_EQ_I64(t, 0, a->dashboard.usage.uses[4 + 16].keyboard);
+
+	/* a break that did complete while closed, after history.csv was saved, is counted */
+	store.history_age = 30 + EA_THREE_MINUTES * EA_SECONDS_PER_TICK;
+	store.usage_age = store.history_age + 130;
+	ea_dashboard_open(&a->dashboard, &host, true, &a->scratch);
+	ea_dashboard_attach(&a->dashboard, 0);
+	DD_EXPECT_EQ_I64(t, 2, today(a)->break_count);
+	done(a);
+}
+
+/* regression: periods a late timer coalesces count toward the next save as much as the periods it sees one by one. The save
+   is due, and it is the writer's to make: the dashboard writes nothing as it applies the periods. */
+static void test_coalesced_periods_count_toward_a_save(dd_test* t)
+{
+	ea_app* a = open_dashboard(t, true);
+	timer_at(a, EA_PERIOD_MS, typing, false);
+	DD_EXPECT(t, !ea_dashboard_save_due(&a->dashboard));
+	timer_at(a, (uint64_t)EA_FLUSH_TICKS * EA_PERIOD_MS, typing, false);
+	DD_EXPECT(t, ea_dashboard_save_due(&a->dashboard));
+	DD_EXPECT_EQ_I64(t, 0, store.file_writes);
+	DD_EXPECT_EQ_I64(t, 0, a->dashboard.ticks_since_flush);
+	done(a);
+}
+
+/* regression: today starts at midnight while the input is unknown, as it does while it is reported */
+static void test_midnight_rolls_today_without_known_input(dd_test* t)
+{
+	ea_app* a = ea_app_state();
+	memset(&store, 0, sizeof store);
+	store.now = memory_default_now + INT64_C(11) * 60 * 60 * 10000000; /* 23:00 */
+	host = memory_host(&store);
+	dd_arena_init_growable(&a->scratch, t->alloc, 0);
+	ea_dashboard_open(&a->dashboard, &host, false, &a->scratch);
+	ea_dashboard_attach(&a->dashboard, 0);
+	DD_EXPECT(t, strcmp(today(a)->date, "2026-03-04") == 0);
+
+	store.now += INT64_C(2) * 60 * 60 * 10000000; /* 01:00 the next day */
+	timer_at(a, EA_PERIOD_MS, unknown, false);
+	DD_EXPECT(t, strcmp(today(a)->date, "2026-03-05") == 0);
+	DD_EXPECT_EQ_I64(t, 100, today(a)->score);
+	done(a);
+}
+
+/* regression: today's score is measured against the break interval as soon as it changes, not at the next sample */
+static void test_a_new_interval_rescores_today(dd_test* t)
+{
+	ea_app* a = open_dashboard(t, false);
+	set_tray(a, true);
+	(void)shown(a);
+	for (int32_t tick = 1; tick <= 45 * EA_TICKS_PER_MINUTE; ++tick)
+	{
+		timer_at(a, (uint64_t)tick * EA_PERIOD_MS, typing, false);
+	}
+	DD_EXPECT_EQ_I64(t, 100, today(a)->score);
+
+	move_slider(a, 30.0);
+	DD_EXPECT_EQ_I64(t, ea_daily_compute_score(today(a), 30), today(a)->score);
+	DD_EXPECT(t, today(a)->score < 100);
+	DD_EXPECT(t, contains_c(a->dashboard.status, "Break overdue"));
+
+	DD_EXPECT_EQ_I64(t, 60, ea_dashboard_set_break_interval(&a->dashboard, 60));
+	DD_EXPECT_EQ_I64(t, 100, today(a)->score);
+	done(a);
+}
+
+/* regression: a twenty-minute mark a coalesced period passes over is shown, not skipped */
+static void test_an_eye_reminder_is_not_skipped(dd_test* t)
+{
+	ea_app* a = open_dashboard(t, false);
+	const int32_t mark = 20 * EA_TICKS_PER_MINUTE;
+	set_tray(a, true);
+	for (int32_t tick = 1; tick < mark; ++tick)
+	{
+		timer_at(a, (uint64_t)tick * EA_PERIOD_MS, typing, false);
+	}
+	DD_EXPECT(t, !a->dashboard.balloon.pending);
+	timer_at(a, (uint64_t)(mark + 1) * EA_PERIOD_MS, typing, false);
+	DD_EXPECT(t, a->dashboard.balloon.pending);
+	DD_EXPECT(t, contains_c(a->dashboard.balloon.title, "20-20-20"));
+	DD_EXPECT(t, !ea_usage_should_show_eye_reminder(&a->dashboard.usage));
+	done(a);
+}
+
+/* regression: the time a coalesced callback covers counts toward the reminder throttle, so a break warning the gap
+   has left due is shown once the throttle has passed in real time, not after as many samples as the callback had
+   periods */
+static void test_a_coalesced_gap_counts_toward_the_reminder_throttle(dd_test* t)
+{
+	ea_app* a = open_dashboard(t, false);
+	const int32_t warning_tick = 51 * EA_TICKS_PER_MINUTE;
+	set_tray(a, true);
+	for (int32_t tick = 1; tick <= warning_tick; ++tick)
+	{
+		timer_at(a, (uint64_t)tick * EA_PERIOD_MS, typing, false);
+	}
+	DD_EXPECT(t, a->dashboard.balloon.pending);
+	a->dashboard.balloon.pending = false;
+
+	/* one callback covers seventeen idle periods, short of a break, and the typing period after them */
+	timer_at(a, (uint64_t)(warning_tick + 18) * EA_PERIOD_MS, typing, false);
+	DD_EXPECT(t, !a->dashboard.balloon.pending);
+	/* six typing periods later, four minutes have passed since the warning */
+	for (int32_t tick = warning_tick + 19; tick <= warning_tick + 24; ++tick)
+	{
+		timer_at(a, (uint64_t)tick * EA_PERIOD_MS, typing, false);
+	}
+	DD_EXPECT(t, a->dashboard.balloon.pending);
+	DD_EXPECT(t, contains_c(a->dashboard.balloon.title, "Take a Break"));
 	done(a);
 }
 
@@ -737,7 +931,254 @@ static void test_label_colors(dd_test* t)
 	done(a);
 }
 
+/* A missed span is idle only under a known sample: an unknown sample covers it too, and it is neither use nor rest. */
+static void test_missed_periods_are_idle_only_under_a_known_sample(dd_test* t)
+{
+	ea_app* a = open_at(t, false, memory_default_now);
+	set_tray(a, true);
+	timer_clock_at(a, 10000, typing, false);
+	timer_clock_at(a, 10000 + 4 * 60 * 60 * 1000, unknown, false);
+	DD_EXPECT_EQ_I64(t, 0, today(a)->break_count);
+	DD_EXPECT_EQ_I64(t, 0, ea_usage_last_break_minutes(&a->dashboard.usage));
+	DD_EXPECT_EQ_I64(t, 1, a->dashboard.usage.uses[0].keyboard);
+	DD_EXPECT(t, !a->dashboard.balloon.pending);
+
+	timer_clock_at(a, 10000 + 2 * 4 * 60 * 60 * 1000, idle_known, false);
+	DD_EXPECT_EQ_I64(t, 1, today(a)->break_count);
+	done(a);
+}
+
+/* A known locked sample is locked time and rest, whatever input it shows; an unknown one records nothing at all. */
+static void test_a_locked_sample_is_locked_and_rest(dd_test* t)
+{
+	ea_app* a = open_at(t, false, memory_default_now);
+	uint64_t now = 0;
+	set_tray(a, true);
+	now = feed(a, now, 1, typing, true);
+	DD_EXPECT_EQ_I64(t, 1, today(a)->locked_ticks);
+	DD_EXPECT_EQ_I64(t, 0, today(a)->keyboard_ticks);
+	DD_EXPECT_EQ_I64(t, 0, today(a)->active_minutes);
+	DD_EXPECT(t, !ea_usage_is_active(&a->dashboard.usage));
+
+	now = feed(a, now, EA_THREE_MINUTES - 1, idle_known, true);
+	DD_EXPECT_EQ_I64(t, 1, today(a)->break_count);
+	DD_EXPECT_EQ_I64(t, 0, ea_usage_last_break_minutes(&a->dashboard.usage));
+	DD_EXPECT(t, !a->dashboard.balloon.pending);
+
+	(void)feed(a, now, 1, unknown, true);
+	DD_EXPECT_EQ_I64(t, EA_THREE_MINUTES, today(a)->locked_ticks);
+	done(a);
+}
+
+/* A break that completes in a gap across midnight counts once, on the local day it completed in. */
+static void test_a_break_across_midnight_counts_on_the_day_it_completed(dd_test* t)
+{
+	/* typing until 23:58, then the timer returns at 00:02: the break completed at 00:01, on the new day */
+	ea_app* a = open_at(t, false, day_at(23, 30));
+	uint64_t now = feed(a, 0, 168, typing, false);
+	timer_clock_at(a, now + 4 * 60 * 1000, idle_known, false);
+	DD_EXPECT(t, strcmp(today(a)->date, "2026-03-05") == 0);
+	DD_EXPECT_EQ_I64(t, 1, today(a)->break_count);
+	DD_EXPECT_EQ_I64(t, 0, a->dashboard.daily.records[0].break_count);
+	done(a);
+
+	/* typing until 23:50, then the timer returns at 00:05: the break completed at 23:53, on the day before */
+	a = open_at(t, false, day_at(23, 30));
+	now = feed(a, 0, 120, typing, false);
+	timer_clock_at(a, now + 15 * 60 * 1000, idle_known, false);
+	DD_EXPECT(t, strcmp(today(a)->date, "2026-03-05") == 0);
+	DD_EXPECT_EQ_I64(t, 1, a->dashboard.daily.records[0].break_count);
+	DD_EXPECT_EQ_I64(t, 0, today(a)->break_count);
+	done(a);
+}
+
+/* The pie is shares of today's sampled periods: each sampled period is in one of its four segments, so the shares add up to
+   the periods sampled. A tick with keyboard and mouse input is keyboard. */
+static void test_the_pie_is_shares_of_todays_sampled_periods(dd_test* t)
+{
+	ea_app* a = open_dashboard(t, false);
+	float segments[EA_PIE_SEGMENTS];
+	int32_t percents[EA_PIE_SEGMENTS];
+	uint64_t now = 0;
+	ea_pie_figures(&a->dashboard, segments, percents);
+	DD_EXPECT(t, percents[0] == 0 && percents[1] == 0 && percents[2] == 0 && percents[3] == 0);
+
+	now = feed(a, now, 60, typing, false);
+	now = feed(a, now, 1, both, false);
+	now = feed(a, now, 30, mouse_only, false);
+	now = feed(a, now, 60, idle_known, false);
+	(void)feed(a, now, 1, idle_known, true);
+	DD_EXPECT_EQ_I64(t, 61, today(a)->keyboard_ticks);
+	DD_EXPECT_EQ_I64(t, 30, today(a)->mouse_ticks);
+	DD_EXPECT_EQ_I64(t, 60, today(a)->idle_ticks);
+	DD_EXPECT_EQ_I64(t, 1, today(a)->locked_ticks);
+
+	ea_pie_figures(&a->dashboard, segments, percents);
+	DD_EXPECT_EQ_I64(t, 40, percents[0]);
+	DD_EXPECT_EQ_I64(t, 20, percents[1]);
+	DD_EXPECT_EQ_I64(t, 39, percents[2]);
+	DD_EXPECT_EQ_I64(t, 1, percents[3]);
+	DD_EXPECT(t, segments[0] + segments[1] + segments[2] + segments[3] == 152.0f);
+	done(a);
+}
+
+/* A callback that comes late, or from a window whose timer kept running while it was hidden, delivers its periods at once:
+   they are one sample, and the window is aged over their span, while the day counts the one sample. The stretch since the
+   last break counts the typing tick, the two missed periods and this one. */
+static void test_a_coalesced_callback_is_one_sample_that_ages_its_span(dd_test* t)
+{
+	ea_app* a = open_dashboard(t, false);
+	timer_at(a, 10000, typing, false);
+	timer_at(a, 40000, idle_known, false);
+	DD_EXPECT_EQ_I64(t, 1, today(a)->idle_ticks);
+	DD_EXPECT_EQ_I64(t, 4, a->dashboard.usage.last_break);
+	done(a);
+}
+
+/* A save publishes history.csv first, and usage.dat only once history.csv has saved. */
+static void test_a_save_publishes_history_before_usage(dd_test* t)
+{
+	ea_app* a = open_dashboard(t, true);
+	ea_dashboard_flush(&a->dashboard);
+	DD_EXPECT(t, strcmp(store.writes, "hu") == 0);
+	store.fail_writes = true;
+	ea_dashboard_flush(&a->dashboard);
+	DD_EXPECT(t, strcmp(store.writes, "huh") == 0);
+	store.fail_writes = false;
+	done(a);
+}
+
+/* What the dashboard does not load is logged as it opens: a history row that is damaged, and a usage.dat that is. */
+static void test_damage_is_logged_when_it_is_not_loaded(dd_test* t)
+{
+	ea_app* a = ea_app_state();
+	static const char rows[] =
+		"date,active_minutes,break_count,longest_stretch,score,keyboard_ticks,mouse_ticks,idle_ticks,"
+		"locked_ticks,micro_pauses\n2026-03-03,1,0,1,100,1,0,0,0,0\ngarbage\n";
+	memset(&store, 0, sizeof store);
+	memcpy(store.history, rows, sizeof rows - 1);
+	store.history_len = sizeof rows - 1;
+	store.has_history = true;
+	store.usage_len = 4;
+	store.has_usage = true;
+	host = memory_host(&store);
+	dd_arena_init_growable(&a->scratch, t->alloc, 0);
+	ea_dashboard_open(&a->dashboard, &host, true, &a->scratch);
+	DD_EXPECT_EQ_I64(t, 2, store.log_lines);
+	DD_EXPECT(t, contains_c(store.last_log, "history.csv"));
+	done(a);
+}
+
+/* The writer's sink: a copy of each outcome it posts, with the generation it was asked with. The block is freed here, as the
+   receiver frees a block it is handed. */
+typedef struct test_sink
+{
+	ea_outcome outcome;
+	uint64_t generation;
+	uint32_t posts;
+} test_sink;
+
+static dd_status test_sink_post(void* ctx, const uint64_t generation, const dd_block* block)
+{
+	test_sink* sink = ctx;
+	ea_save_block copy;
+	memcpy(&copy, block, sizeof copy);
+	sink->outcome = copy.outcome;
+	sink->generation = generation;
+	dd_block_free(block, sys_heap_allocator());
+	(void)sys_atomic_add_u32(&sink->posts, 1);
+	return DD_OK;
+}
+
+/* Waits, bounded, for the writer, which runs on its own thread, to post n outcomes. */
+static bool wait_for_posts(test_sink* sink, const uint32_t n)
+{
+	for (uint32_t waited = 0; waited < 5000; ++waited)
+	{
+		if (sys_atomic_load_u32(&sink->posts) >= n)
+		{
+			return true;
+		}
+		sys_sleep_ms(1);
+	}
+	return false;
+}
+
+/* The writer makes a periodic save on its own thread, history.csv first; its outcome, posted with the generation the save was
+   asked with, is applied to the dashboard as the latest save made. */
+static void test_a_periodic_save_is_published_and_applied(dd_test* t)
+{
+	ea_app* a = open_at(t, true, memory_default_now);
+	ea_saver saver;
+	test_sink sink;
+	ea_saver_sink hook = {&sink, test_sink_post};
+	dd_error error;
+	memset(&sink, 0, sizeof sink);
+	memset(&error, 0, sizeof error);
+	DD_EXPECT(t, ea_saver_start(&saver, &host, &hook, sys_heap_allocator(), &error));
+	(void)feed(a, 0, EA_FLUSH_TICKS, typing, false);
+	DD_EXPECT(t, ea_dashboard_save_due(&a->dashboard));
+	DD_EXPECT(t, ea_saver_submit(&saver, &a->dashboard, 7));
+	DD_EXPECT(t, wait_for_posts(&sink, 1));
+	DD_EXPECT_EQ_U64(t, 7, sink.generation);
+	DD_EXPECT(t, sink.outcome.history_status == DD_OK && sink.outcome.usage_attempted &&
+	                 sink.outcome.usage_status == DD_OK);
+	DD_EXPECT(t, strcmp(store.writes, "hu") == 0);
+	ea_dashboard_saved(&a->dashboard, &sink.outcome);
+	DD_EXPECT_EQ_I64(t, 0, store.log_lines);
+	ea_saver_stop(&saver);
+	done(a);
+}
+
+/* An outcome of a save since made is dropped rather than applied after the later one; a current failure is logged once. */
+static void test_a_stale_outcome_is_dropped(dd_test* t)
+{
+	ea_app* a = open_at(t, true, memory_default_now);
+	static uint8_t history[EA_HISTORY_MAX_BYTES];
+	static uint8_t usage[EA_USAGE_FILE_BYTES];
+	ea_files files;
+	ea_outcome first;
+	ea_outcome second;
+	ea_outcome third;
+	uint64_t sequence = 0;
+
+	ea_dashboard_snapshot(&a->dashboard, dd_slice_u8_make(history, sizeof history),
+	                      dd_slice_u8_make(usage, sizeof usage), &files, &sequence);
+	store.fail_writes = true;
+	ea_publish(&host, &files, sequence, &first);
+	store.fail_writes = false;
+
+	ea_dashboard_snapshot(&a->dashboard, dd_slice_u8_make(history, sizeof history),
+	                      dd_slice_u8_make(usage, sizeof usage), &files, &sequence);
+	ea_publish(&host, &files, sequence, &second);
+	ea_dashboard_saved(&a->dashboard, &first);
+	DD_EXPECT_EQ_I64(t, 0, store.log_lines);
+	ea_dashboard_saved(&a->dashboard, &second);
+	DD_EXPECT_EQ_I64(t, 0, store.log_lines);
+
+	ea_dashboard_snapshot(&a->dashboard, dd_slice_u8_make(history, sizeof history),
+	                      dd_slice_u8_make(usage, sizeof usage), &files, &sequence);
+	store.fail_writes = true;
+	ea_publish(&host, &files, sequence, &third);
+	store.fail_writes = false;
+	ea_dashboard_saved(&a->dashboard, &third);
+	DD_EXPECT_EQ_I64(t, 1, store.log_lines);
+	DD_EXPECT(t, contains_c(store.last_log, "history"));
+	done(a);
+}
+
 static const dd_test_case cases[] = {
+	{"missed_periods_are_idle_only_under_a_known_sample", test_missed_periods_are_idle_only_under_a_known_sample},
+	{"a_locked_sample_is_locked_and_rest", test_a_locked_sample_is_locked_and_rest},
+	{"a_break_across_midnight_counts_on_the_day_it_completed",
+     test_a_break_across_midnight_counts_on_the_day_it_completed},
+	{"the_pie_is_shares_of_todays_sampled_periods", test_the_pie_is_shares_of_todays_sampled_periods},
+	{"a_coalesced_callback_is_one_sample_that_ages_its_span",
+     test_a_coalesced_callback_is_one_sample_that_ages_its_span},
+	{"a_save_publishes_history_before_usage", test_a_save_publishes_history_before_usage},
+	{"damage_is_logged_when_it_is_not_loaded", test_damage_is_logged_when_it_is_not_loaded},
+	{"a_periodic_save_is_published_and_applied", test_a_periodic_save_is_published_and_applied},
+	{"a_stale_outcome_is_dropped", test_a_stale_outcome_is_dropped},
 	{"layout", test_layout},
 	{"window_actions", test_window_actions},
 	{"delay_editor", test_delay_editor},
@@ -747,6 +1188,12 @@ static const dd_test_case cases[] = {
 	{"sampling_flush_and_session_events", test_sampling_flush_and_session_events},
 	{"frame_teardown_flushes", test_frame_teardown_flushes},
 	{"a_recovered_failure_is_logged_again", test_a_recovered_failure_is_logged_again},
+	{"a_torn_save_does_not_count_a_break_twice", test_a_torn_save_does_not_count_a_break_twice},
+	{"coalesced_periods_count_toward_a_save", test_coalesced_periods_count_toward_a_save},
+	{"midnight_rolls_today_without_known_input", test_midnight_rolls_today_without_known_input},
+	{"a_new_interval_rescores_today", test_a_new_interval_rescores_today},
+	{"an_eye_reminder_is_not_skipped", test_an_eye_reminder_is_not_skipped},
+	{"a_coalesced_gap_counts_toward_the_reminder_throttle", test_a_coalesced_gap_counts_toward_the_reminder_throttle},
 	{"unknown_activity", test_unknown_activity},
 	{"without_a_tray", test_without_a_tray},
 	{"shared_controls_and_policy_state", test_shared_controls_and_policy_state},

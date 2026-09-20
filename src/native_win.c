@@ -15,13 +15,16 @@
 #include <windows.h>
 #include <wtsapi32.h>
 #include <wchar.h>
+#include <string.h>
 
+/* The Windows input monitor: the last tick read and its total, unwrapped so that a newer tick is a larger one, and the
+   shared model's state for the account of input and the pointer. */
 static struct
 {
-	DWORD last_input_tick;
-	POINT last_mouse;
-	bool has_input_tick;
-	bool has_mouse;
+	ea_input_track track;
+	DWORD last_tick;
+	int64_t total_ticks;
+	bool has_tick;
 } monitor;
 
 uint64_t ea_native_elapsed_ms(void)
@@ -29,63 +32,54 @@ uint64_t ea_native_elapsed_ms(void)
 	return GetTickCount64();
 }
 
-bool ea_native_input_open(void)
+/* The newest input tick, unwrapped and kept for the next read. Only a tick that was read is kept. */
+static int64_t advance_tick(const DWORD tick)
+{
+	monitor.total_ticks = monitor.has_tick ? ea_tick_unwrap(monitor.total_ticks, monitor.last_tick, tick)
+	                                       : (int64_t)tick;
+	monitor.last_tick = tick;
+	monitor.has_tick = true;
+	return monitor.total_ticks;
+}
+
+/* Reads the system's account of input and the cursor, once for a sample. */
+static ea_input_reading read_system(void)
 {
 	LASTINPUTINFO last_input;
+	ea_input_reading read;
+	POINT cursor = {0, 0};
+	memset(&read, 0, sizeof read);
 	last_input.cbSize = sizeof last_input;
-	monitor.has_input_tick = GetLastInputInfo(&last_input) != FALSE;
-	if (monitor.has_input_tick)
+	read.reported = GetLastInputInfo(&last_input) != FALSE;
+	if (read.reported)
 	{
-		monitor.last_input_tick = last_input.dwTime;
+		read.newest_ns = advance_tick(last_input.dwTime);
 	}
-	monitor.has_mouse = monitor.has_input_tick && GetCursorPos(&monitor.last_mouse) != FALSE;
-	return monitor.has_mouse;
+	read.pointer_read = GetCursorPos(&cursor) != FALSE;
+	read.x = cursor.x;
+	read.y = cursor.y;
+	return read;
+}
+
+bool ea_native_input_open(void)
+{
+	/* The baseline is the system's now, so the first sample compares with it. */
+	const ea_input_reading read = read_system();
+	(void)ea_input_track_step(&monitor.track, &read, 0);
+	return read.reported && read.pointer_read;
 }
 
 void ea_native_input_close(void)
 {
-	monitor.has_input_tick = false;
-	monitor.has_mouse = false;
+	memset(&monitor, 0, sizeof monitor);
 }
 
-/* Retire each observed tick even if it cannot be classified. After a failed read, rebase the cursor without counting
-   movement across the gap. */
+/* A tick that is read is consumed once, even where it cannot be classified; a failed read leaves the baseline for the next
+   sample, and drops the pointer's place, so movement across the gap is not counted. */
 ea_input_sample ea_native_input_sample(void)
 {
-	LASTINPUTINFO last_input;
-	last_input.cbSize = sizeof last_input;
-	if (!GetLastInputInfo(&last_input))
-	{
-		monitor.has_mouse = false;
-		return (ea_input_sample){0};
-	}
-
-	const bool had_input_tick = monitor.has_input_tick;
-	const bool changed = had_input_tick && last_input.dwTime != monitor.last_input_tick;
-	monitor.has_input_tick = true;
-	monitor.last_input_tick = last_input.dwTime;
-	ea_input_sample sample = {.known = had_input_tick && !changed};
-	if (sample.known && monitor.has_mouse)
-	{
-		return sample;
-	}
-
-	POINT cursor = {0, 0};
-	if (!GetCursorPos(&cursor))
-	{
-		monitor.has_mouse = false;
-		return sample;
-	}
-
-	if (changed && monitor.has_mouse)
-	{
-		const bool moved = cursor.x != monitor.last_mouse.x || cursor.y != monitor.last_mouse.y;
-		const ea_input_counts counts = ea_classify_input(true, moved, true, false);
-		sample = (ea_input_sample){.mouse = counts.mouse, .keyboard = counts.keyboard, .known = true};
-	}
-	monitor.last_mouse = cursor;
-	monitor.has_mouse = true;
-	return sample;
+	const ea_input_reading read = read_system();
+	return ea_input_track_step(&monitor.track, &read, 0);
 }
 
 /* The session's state says a lock; the input desktop says a lock the state has not caught up with yet, or a secure prompt over

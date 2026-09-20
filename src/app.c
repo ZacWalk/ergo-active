@@ -11,10 +11,12 @@
 
 #include "libdesktop/base.h"
 #include "libdesktop/platform.h"
+#include "libdesktop/sys/atomic.h"
 #include "libdesktop/sys/heap.h"
 #include "libdesktop/sys/instance.h"
 #include "libdesktop/sys/log.h"
 #include "libdesktop/sys/settings.h"
+#include "libdesktop/sys/thread.h"
 #include "libdesktop/ui.h"
 
 #include <math.h>
@@ -33,7 +35,19 @@ enum
 	EA_PLACEMENT_BYTES = 44,
 	EA_SW_SHOWNORMAL = 1,
 	EA_SW_SHOWMAXIMIZED = 3,
-	EA_INSTANCE_TIMEOUT_MS = 2000
+	EA_INSTANCE_TIMEOUT_MS = 2000,
+	/* A second launch the first declines, being on its way out or not yet serving, waits this long for its lock. */
+	EA_INSTANCE_WAIT_MS = 10000,
+	EA_INSTANCE_RETRY_MS = 100
+};
+
+/* The gate a second launch's signal passes: closed until the run serves it and once shutdown begins, so a launch is
+   never accepted into a loop that will not hand it over; busy while the receiver's thread posts it. */
+enum
+{
+	EA_GATE_CLOSED = 0,
+	EA_GATE_OPEN = 1,
+	EA_GATE_BUSY = 2
 };
 
 static ea_app app;
@@ -66,6 +80,22 @@ static void log_line(const char* message)
 	if (log != NULL)
 	{
 		sys_log_write(log, SYS_LOG_MESSAGE, dd_string_cstr("ergo-active"), dd_string_cstr(message));
+	}
+}
+
+/* Shutdown begins: a second launch is declined from now on. A signal the receiver's thread is posting is let finish
+   first, so its post is made while the loop still hands posts over. */
+static void close_signal_gate(void)
+{
+	uint32_t expected = EA_GATE_OPEN;
+	while (!sys_atomic_compare_exchange_u32(&app.signal_gate, &expected, EA_GATE_CLOSED))
+	{
+		if (expected == EA_GATE_CLOSED)
+		{
+			return;
+		}
+		sys_cpu_pause();
+		expected = EA_GATE_OPEN;
 	}
 }
 
@@ -214,6 +244,7 @@ void ea_request_exit(void)
 {
 	if (app.window_open)
 	{
+		close_signal_gate();
 		pf_quit(0);
 	}
 }
@@ -229,6 +260,7 @@ bool ea_close_requested(void)
 		return false;
 	}
 	/* The platform reaps a natively closed window before the app's stop callback. */
+	close_signal_gate();
 	if (!app.agent_session)
 	{
 		save_placement();
@@ -282,6 +314,19 @@ void ea_tray_heard(const dd_view_u8 payload)
 		at.y = (float)((double)(y - client_top) / scale);
 		(void)ui_menu_show(&app.dashboard_view.view, EA_MENU_TRAY, 0, 0, at);
 	}
+}
+
+/* A periodic save's outcome, on the loop's thread: the dashboard applies it while it is the latest save made. */
+void ea_saved_heard(const dd_view_u8 payload)
+{
+	ea_save_block block;
+	if (payload.len != sizeof block ||
+	    dd_block_check(payload, (uint32_t)EA_SAVE_MAGIC, (uint32_t)EA_SAVE_VERSION) == NULL)
+	{
+		return;
+	}
+	memcpy(&block, payload.p, sizeof block);
+	ea_dashboard_saved(&app.dashboard, &block.outcome);
 }
 
 /* Where the window was, as the Windows placement the application always saved. */
@@ -361,7 +406,7 @@ static bool saved_placement(pf_placement* out)
 /* ---- The timer and the input --------------------------------------------------------------------------------------- */
 
 /* One timer period: the input and the lock are read only when periods have passed, and the dashboard's policy decides
-   what they mean. */
+   what they mean. A save due is handed to the writer; while no writer runs, one it cannot take is made here. */
 void ea_period(void)
 {
 	const uint64_t periods = ea_dashboard_take_periods(&app.dashboard, ea_native_elapsed_ms());
@@ -375,6 +420,15 @@ void ea_period(void)
 	locked = ea_native_screen_locked();
 	ea_dashboard_apply(&app.dashboard, periods, input, locked);
 	app.data_version += 1;
+	if (ea_dashboard_save_due(&app.dashboard))
+	{
+		if (!ea_saver_submit(&app.saver, &app.dashboard, app.dashboard_view.view.generation) &&
+		    !ea_saver_running(&app.saver))
+		{
+			ea_dashboard_flush(&app.dashboard);
+		}
+		ea_dashboard_save_delay_if_changed(&app.dashboard);
+	}
 
 	show_balloon();
 	ea_apply_tray();
@@ -391,12 +445,27 @@ void ea_period(void)
 
 /* ---- The lifecycle ------------------------------------------------------------------------------------------------- */
 
-/* A second launch, on the receiver's thread: the window is asked for through the dashboard's view. */
+/* A second launch, on the receiver's thread: the window is asked for through the dashboard's view. Declined unless the
+   gate is open, so the launch is not told it was taken by a run that is starting or ending. */
 static bool receive_signal(void* ctx, dd_view_string args)
 {
 	(void)ctx;
 	(void)args;
-	return pf_post(&app.dashboard_view.view, EA_POST_SHOW, 0, dd_view_u8_make(NULL, 0)) == DD_OK;
+	uint32_t expected = EA_GATE_OPEN;
+	if (!sys_atomic_compare_exchange_u32(&app.signal_gate, &expected, EA_GATE_BUSY))
+	{
+		return false;
+	}
+	const bool posted = pf_post(&app.dashboard_view.view, EA_POST_SHOW, 0, dd_view_u8_make(NULL, 0)) == DD_OK;
+	sys_atomic_store_u32(&app.signal_gate, EA_GATE_OPEN);
+	return posted;
+}
+
+/* Where the writer's outcomes go: to the dashboard's view, which hears them on the loop's thread. */
+static dd_status saver_post(void* ctx, const uint64_t generation, const dd_block* block)
+{
+	(void)ctx;
+	return pf_post_block(&app.dashboard_view.view, EA_POST_SAVED, generation, block);
 }
 
 static void system_heard(void* ctx, pf_system_event event)
@@ -405,37 +474,59 @@ static void system_heard(void* ctx, pf_system_event event)
 	if (event == PF_SYS_SESSION_ENDING)
 	{
 		app.session_ending = true;
+		/* The writer's saves end first, so the save made here is the last one. */
+		ea_saver_stop(&app.saver);
 		ea_dashboard_flush(&app.dashboard);
 	}
 }
 
 /* The single-instance lock: false where this run must go no further, a second copy that signalled the first among
-   them. */
+   them. A first copy that declines the signal, or does not serve it yet, is starting or ending: the lock is tried
+   again for a while, so a launch made as the first exits becomes the instance rather than vanish. */
 static bool take_instance(dd_status* status)
 {
-	bool already_running = false;
 	dd_error error;
 	char message[EA_ERROR_BYTES + 64];
-	memset(&error, 0, sizeof error);
-	*status = sys_instance_lock_acquire(dd_string_cstr(instance_lock_name), &app.instance_lock, &already_running,
-	                                    &error);
-	if (*status != DD_OK)
+	for (uint32_t waited = 0;; waited += EA_INSTANCE_RETRY_MS)
 	{
-		(void)snprintf(message, sizeof message, "could not acquire its instance lock: %s", error.text);
-		log_line(message);
-		return false;
-	}
-	if (already_running)
-	{
+		bool already_running = false;
+		memset(&error, 0, sizeof error);
+		*status = sys_instance_lock_acquire(dd_string_cstr(instance_lock_name), &app.instance_lock, &already_running,
+		                                    &error);
+		if (*status != DD_OK)
+		{
+			(void)snprintf(message, sizeof message, "could not acquire its instance lock: %s", error.text);
+			log_line(message);
+			return false;
+		}
+		if (!already_running)
+		{
+			app.instance_locked = true;
+			return true;
+		}
+
 		/* A second copy signals the first and exits before the window is made, with the code a normal run ends with. */
 		memset(&error, 0, sizeof error);
-		(void)sys_instance_send(dd_string_cstr(show_window_signal), dd_view_string_make(NULL, 0),
-		                        EA_INSTANCE_TIMEOUT_MS, &app.scratch, &error);
-		pf_quit(0);
-		return false;
+		const sys_instance_reply reply = sys_instance_send(dd_string_cstr(show_window_signal),
+		                                                   dd_view_string_make(NULL, 0), EA_INSTANCE_TIMEOUT_MS,
+		                                                   &app.scratch, &error);
+		const bool retry = reply == SYS_INSTANCE_DECLINED || reply == SYS_INSTANCE_NOT_RUNNING;
+		if (!retry || waited >= EA_INSTANCE_WAIT_MS)
+		{
+			if (reply != SYS_INSTANCE_ACCEPTED)
+			{
+				(void)snprintf(message, sizeof message, "the running copy did not take the launch: %s",
+				               reply == SYS_INSTANCE_DECLINED      ? "it declined"
+				               : reply == SYS_INSTANCE_NOT_RUNNING ? "it does not answer"
+				               : reply == SYS_INSTANCE_TIMED_OUT   ? "it timed out"
+				                                                   : error.text);
+				log_line(message);
+			}
+			pf_quit(0);
+			return false;
+		}
+		sys_sleep_ms(EA_INSTANCE_RETRY_MS);
 	}
-	app.instance_locked = true;
-	return true;
 }
 
 static void load_dashboard_icon(void)
@@ -534,6 +625,8 @@ static dd_status start_run(const pf_start* info)
 	{
 		log_line("keyboard and mouse activity could not be determined at startup");
 	}
+	/* The timer's periods count from here, before the window opens and arms the timer, so its first period is whole. */
+	ea_dashboard_attach(&app.dashboard, ea_native_elapsed_ms());
 
 	status = open_window();
 	if (status != DD_OK)
@@ -555,19 +648,39 @@ static dd_status start_run(const pf_start* info)
 		}
 	}
 	ea_dashboard_set_tray(&app.dashboard, app.tray_installed);
-	ea_dashboard_attach(&app.dashboard, ea_native_elapsed_ms());
 	ea_update_commands();
 	ea_views_sync();
+
+	/* The writer saves on its own thread, from the window's view onwards. An agent session saves nothing, so it has none. */
+	if (!app.agent_session)
+	{
+		dd_error error;
+		const ea_saver_sink sink = {NULL, saver_post};
+		memset(&error, 0, sizeof error);
+		if (!ea_saver_start(&app.saver, &app.services.host, &sink, sys_heap_allocator(), &error))
+		{
+			char message[EA_ERROR_BYTES + 128];
+			(void)snprintf(message, sizeof message,
+			               "the background writer could not start, so saves are made on the loop's thread: %s",
+			               error.text);
+			log_line(message);
+		}
+	}
 
 	/* The signal is the process's, which keeps it after the application has gone. */
 	if (!app.agent_session)
 	{
 		dd_error error;
 		memset(&error, 0, sizeof error);
+		sys_atomic_store_u32(&app.signal_gate, EA_GATE_OPEN);
 		if (sys_instance_receive(dd_string_cstr(show_window_signal), receive_signal, NULL, sys_heap_allocator(),
 		                         &app.receiver, &error) == DD_OK)
 		{
 			app.receiving = true;
+		}
+		else
+		{
+			close_signal_gate();
 		}
 	}
 	(void)pf_system_listen(system_heard, NULL);
@@ -578,18 +691,22 @@ static void stop(void* ctx)
 {
 	draw_textures* textures = pf_textures();
 	(void)ctx;
-	if (!app.agent_session && app.window_open)
-	{
-		save_placement();
-	}
-	if (app.dashboard.host != NULL)
-	{
-		ea_dashboard_close(&app.dashboard);
-	}
+	/* A second launch is declined, and no longer heard, before anything else is taken down. */
+	close_signal_gate();
 	if (app.receiving)
 	{
 		sys_instance_receiver_stop(&app.receiver);
 		app.receiving = false;
+	}
+	if (!app.agent_session && app.window_open)
+	{
+		save_placement();
+	}
+	/* The writer's last save is made before the dashboard's final one, so the final one is the latest on disk. */
+	ea_saver_stop(&app.saver);
+	if (app.dashboard.host != NULL)
+	{
+		ea_dashboard_close(&app.dashboard);
 	}
 	if (app.tray_installed)
 	{

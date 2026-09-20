@@ -25,8 +25,7 @@ static const char* const posture_tips[] = {
 
 enum
 {
-	EA_POSTURE_TIPS = (int)(sizeof posture_tips / sizeof posture_tips[0]),
-	EA_TOTAL_TICKS = EA_MAX_MINUTES * EA_TICKS_PER_MINUTE
+	EA_POSTURE_TIPS = (int)(sizeof posture_tips / sizeof posture_tips[0])
 };
 
 static void add_text(ld_string_buf* text, const char* s)
@@ -98,6 +97,45 @@ static void show_eye_reminder(ea_dashboard* d)
 		set_notice(d, eye_line);
 	}
 	d->last_balloon_ticks = 0;
+	ea_usage_eye_reminder_shown(&d->usage);
+}
+
+/* The status line, and the urgency, from the stretch, the interval and today's score as they are now. */
+static void refresh_status(ea_dashboard* d)
+{
+	const int32_t delay = d->delay.value;
+	const int32_t last_break = ea_usage_last_break_minutes(&d->usage);
+	d->urgency = ea_urgency_level(last_break, delay);
+	const int32_t overdue = last_break - delay;
+	const int32_t score = ea_daily_today(&d->daily)->score;
+	if (!d->activity_known)
+	{
+		(void)snprintf(d->status, sizeof d->status, "ergo-active");
+	}
+	else if (overdue > 0)
+	{
+		(void)snprintf(d->status, sizeof d->status, "ergo-active - Break overdue by %" PRId32 "m | Score: %" PRId32,
+		               overdue, score);
+	}
+	else
+	{
+		(void)snprintf(d->status, sizeof d->status, "ergo-active - Next break in %" PRId32 "m | Score: %" PRId32,
+		               -overdue, score);
+	}
+}
+
+/* The break interval may have changed: today's score is measured against the one now set, and a status line already
+   shown says so. */
+static void interval_changed(ea_dashboard* d)
+{
+	if (d->daily.break_interval != d->delay.value)
+	{
+		ea_daily_set_break_interval(&d->daily, d->delay.value);
+		if (d->status[0] != '\0')
+		{
+			refresh_status(d);
+		}
+	}
 }
 
 void ea_dashboard_open(ea_dashboard* d, const ea_host* host, const bool stored, dd_arena* scratch)
@@ -111,6 +149,8 @@ void ea_dashboard_open(ea_dashboard* d, const ea_host* host, const bool stored, 
 	ea_daily_open(&d->daily, host, stored, scratch);
 	const int32_t saved = host->load_delay(host->ctx, EA_MIN_DELAY, EA_MAX_DELAY, EA_DEFAULT_DELAY);
 	ea_delay_init(&d->delay, EA_MIN_DELAY, EA_MAX_DELAY, saved);
+	d->delay_saved = d->delay.value;
+	ea_daily_set_break_interval(&d->daily, d->delay.value);
 
 	if (d->usage.error[0] != '\0')
 	{
@@ -120,14 +160,29 @@ void ea_dashboard_open(ea_dashboard* d, const ea_host* host, const bool stored, 
 	{
 		report(d, EA_REPORT_HISTORY, "history", d->daily.error);
 	}
+	/* Damage is not an error the stores report: what was not loaded is logged once, here. */
+	if (d->usage.damaged)
+	{
+		host->log(host->ctx,
+		          dd_string_cstr("ergo-active usage.dat is damaged or from another version: its window starts "
+		                         "empty"));
+	}
+	if (d->daily.skipped > 0)
+	{
+		char line[EA_NOTICE_BYTES];
+		(void)snprintf(line, sizeof line, "ergo-active history.csv: %" PRId32 " damaged or repeated row(s) not loaded",
+		               d->daily.skipped);
+		host->log(host->ctx, dd_string_cstr(line));
+	}
 }
 
 void ea_dashboard_attach(ea_dashboard* d, const uint64_t now_ms)
 {
+	int64_t completed = 0;
 	d->last_timer_ms = now_ms;
-	if (ea_usage_take_break_while_closed(&d->usage))
+	if (ea_usage_take_break_while_closed(&d->usage, &completed))
 	{
-		ea_daily_record_break(&d->daily);
+		ea_daily_record_break_at(&d->daily, completed);
 	}
 }
 
@@ -149,27 +204,32 @@ uint64_t ea_dashboard_take_periods(ea_dashboard* d, const uint64_t now_ms)
 
 void ea_dashboard_apply(ea_dashboard* d, const uint64_t periods, const ea_input_sample input, const bool locked)
 {
-	/* The gap before this period is time the timer never saw: idle, and a break if it was long enough. */
-	if (periods >= 2)
+	/* The periods before this one were missed. This sample reports the input since the last one, so a known sample says
+	   those periods were idle, and a break they complete counts once, on the local day it completed in. An unknown sample
+	   says nothing of them: they are neither use nor rest, and no break can come of them. */
+	if (periods >= 2 && input.known)
 	{
-		const bool was_current_day = ea_daily_is_current_day(&d->daily);
-		const ea_step_events gap = ea_usage_age(&d->usage, (int64_t)periods - 1);
+		const ea_step_events gap = ea_usage_age(&d->usage, (int64_t)(periods - 1));
 		if (gap.break_completed)
 		{
+			/* The last missed period ends a tick before now, so the break ended ticks_after_break + 1 ticks before now. */
+			const int64_t now = d->host->utc_now(d->host->ctx);
+			ea_daily_record_break_at(&d->daily, now - (gap.ticks_after_break + 1) * EA_UNITS_PER_TICK);
 			d->notice[0] = '\0';
-			if (was_current_day)
-			{
-				ea_daily_record_break(&d->daily);
-			}
 		}
 	}
+	/* Today starts at midnight whether or not the input is known to record anything in it. */
+	ea_daily_roll(&d->daily);
 
 	/* Activity the system does not report is neither use nor rest: nothing is recorded and no reminder is due. */
 	d->activity_known = input.known;
 	if (input.known)
 	{
 		const ea_step_events events = ea_usage_step(&d->usage, locked ? 0 : input.mouse, locked ? 0 : input.keyboard);
-		++d->last_balloon_ticks;
+		/* The throttle measures the time since the last reminder, so the periods a coalesced callback covers count
+		   as much as this one. Its count stops at INT32_MAX. */
+		const uint64_t room = (uint64_t)(INT32_MAX - d->last_balloon_ticks);
+		d->last_balloon_ticks += (int32_t)(periods < room ? periods : room);
 		const ea_tick_sample sample = {
 			.keyboard = !locked && input.keyboard > 0,
 			.mouse = !locked && input.mouse > 0,
@@ -201,58 +261,133 @@ void ea_dashboard_apply(ea_dashboard* d, const uint64_t periods, const ea_input_
 		}
 	}
 
-	d->urgency = ea_urgency_level(last_break, delay);
-	const int32_t overdue = last_break - delay;
-	const int32_t score = ea_daily_today(&d->daily)->score;
-	if (!d->activity_known)
+	refresh_status(d);
+
+	/* Every period the call covers is one the files have not saved, a coalesced gap's as much as this one. */
+	const uint64_t unsaved = (uint64_t)d->ticks_since_flush + periods;
+	if (unsaved >= EA_FLUSH_TICKS)
 	{
-		(void)snprintf(d->status, sizeof d->status, "ergo-active");
-	}
-	else if (overdue > 0)
-	{
-		(void)snprintf(d->status, sizeof d->status, "ergo-active - Break overdue by %" PRId32 "m | Score: %" PRId32,
-		               overdue, score);
+		d->ticks_since_flush = 0;
+		d->save_due = true;
 	}
 	else
 	{
-		(void)snprintf(d->status, sizeof d->status, "ergo-active - Next break in %" PRId32 "m | Score: %" PRId32,
-		               -overdue, score);
-	}
-
-	if (++d->ticks_since_flush >= EA_FLUSH_TICKS)
-	{
-		d->ticks_since_flush = 0;
-		ea_dashboard_flush(d);
+		d->ticks_since_flush = (int32_t)unsaved;
 	}
 }
 
-void ea_dashboard_flush(ea_dashboard* d)
+bool ea_dashboard_save_due(const ea_dashboard* d)
 {
-	if (ea_usage_flush(&d->usage, d->scratch))
+	return d->save_due;
+}
+
+/* A save's failures, as they are applied on the loop's thread: a failure is logged once until its store saves again, and
+   usage.dat is only reported where it was attempted, after history.csv saved. */
+static void apply_outcome(ea_dashboard* d, const ea_outcome* outcome)
+{
+	if (outcome->history_status == DD_OK)
 	{
-		d->reported[EA_REPORT_USAGE][0] = '\0';
-	}
-	else
-	{
-		report(d, EA_REPORT_USAGE, "usage", d->usage.error);
-	}
-	if (ea_daily_flush(&d->daily, d->scratch))
-	{
+		d->daily.error[0] = '\0';
 		d->reported[EA_REPORT_HISTORY][0] = '\0';
 	}
 	else
 	{
+		(void)snprintf(d->daily.error, sizeof d->daily.error, "%s", outcome->history_error);
 		report(d, EA_REPORT_HISTORY, "history", d->daily.error);
 	}
+	if (!outcome->usage_attempted)
+	{
+		return;
+	}
+	if (outcome->usage_status == DD_OK)
+	{
+		d->usage.error[0] = '\0';
+		d->reported[EA_REPORT_USAGE][0] = '\0';
+	}
+	else
+	{
+		(void)snprintf(d->usage.error, sizeof d->usage.error, "%s", outcome->usage_error);
+		report(d, EA_REPORT_USAGE, "usage", d->usage.error);
+	}
+}
+
+/* The files as they stand, formatted into the slices a save publishes. */
+static void format_files(const ea_dashboard* d, const dd_slice_u8 history, const dd_slice_u8 usage, ea_files* files)
+{
+	files->history = dd_view_u8_make(history.p, ea_daily_format(&d->daily, history));
+	files->usage = dd_view_u8_make(usage.p, ea_usage_format(&d->usage, usage));
+	files->history_stored = d->daily.stored;
+	files->usage_stored = d->usage.stored;
+}
+
+void ea_dashboard_snapshot(ea_dashboard* d, const dd_slice_u8 history, const dd_slice_u8 usage, ea_files* files,
+                           uint64_t* sequence)
+{
+	d->save_due = false;
+	d->save_sequence += 1;
+	*sequence = d->save_sequence;
+	format_files(d, history, usage, files);
+}
+
+void ea_dashboard_saved(ea_dashboard* d, const ea_outcome* outcome)
+{
+	/* A save made since this one reports its own outcome, so an older one is dropped rather than applied after it. */
+	if (outcome->sequence == d->save_sequence)
+	{
+		apply_outcome(d, outcome);
+	}
+}
+
+static void save_delay(ea_dashboard* d)
+{
 	dd_error error = {0};
 	if (d->host->save_delay(d->host->ctx, d->delay.value, &error) == DD_OK)
 	{
+		d->delay_saved = d->delay.value;
 		d->reported[EA_REPORT_SETTINGS][0] = '\0';
 	}
 	else
 	{
 		report(d, EA_REPORT_SETTINGS, "settings", error.text);
 	}
+}
+
+void ea_dashboard_save_delay_if_changed(ea_dashboard* d)
+{
+	if (d->delay.value != d->delay_saved)
+	{
+		save_delay(d);
+	}
+}
+
+/* history.csv first, then usage.dat only once it has saved: usage.dat says what the days have counted, so a save that
+   stops between the two is found when usage.dat is read, and the days neither lose nor count again what lies between. This
+   save is made on the loop's thread, and only where the writer is stopped or cannot be started, so it never interleaves
+   with one of the writer's. */
+void ea_dashboard_flush(ea_dashboard* d)
+{
+	d->save_due = false;
+	d->save_sequence += 1;
+	const dd_arena_mark mark = dd_arena_save(d->scratch);
+	const dd_slice_u8 history = dd_arena_bytes(d->scratch, EA_HISTORY_MAX_BYTES);
+	const dd_slice_u8 usage = dd_arena_bytes(d->scratch, EA_USAGE_FILE_BYTES);
+	ea_outcome outcome;
+	if (history.p == NULL || usage.p == NULL)
+	{
+		memset(&outcome, 0, sizeof outcome);
+		outcome.history_status = DD_NO_MEMORY;
+		(void)snprintf(outcome.history_error, sizeof outcome.history_error, "could not format history.csv");
+		apply_outcome(d, &outcome);
+	}
+	else
+	{
+		ea_files files;
+		format_files(d, history, usage, &files);
+		ea_publish(d->host, &files, d->save_sequence, &outcome);
+		apply_outcome(d, &outcome);
+	}
+	dd_arena_restore(d->scratch, mark);
+	save_delay(d);
 }
 
 void ea_dashboard_close(ea_dashboard* d)
@@ -286,27 +421,32 @@ bool ea_dashboard_edit_changed(ea_dashboard* d, const dd_string typed)
 	if (digits_only)
 	{
 		ea_delay_text_changed(&d->delay, typed);
+		interval_changed(d);
 		return false;
 	}
 
 	ea_delay_text_changed(&d->delay, dd_string_make(digits, count));
 	d->delay.version += 1;
+	interval_changed(d);
 	return true;
 }
 
 void ea_dashboard_edit_committed(ea_dashboard* d)
 {
 	ea_delay_commit(&d->delay);
+	interval_changed(d);
 }
 
 void ea_dashboard_slider_moved(ea_dashboard* d, const int32_t value)
 {
 	ea_delay_set_value(&d->delay, value);
+	interval_changed(d);
 }
 
 int32_t ea_dashboard_set_break_interval(ea_dashboard* d, const int32_t minutes)
 {
 	ea_delay_set_value(&d->delay, minutes);
+	interval_changed(d);
 	return d->delay.value;
 }
 
@@ -389,7 +529,7 @@ void ea_dashboard_agent_summary(const ea_dashboard* d, const int32_t bucket_minu
 	txt_json_writer_array(json);
 
 	/* Oldest to newest buckets covering the four-hour rolling window. */
-	for (int32_t end_tick = EA_TOTAL_TICKS; end_tick > 0; end_tick -= ticks_per_bucket)
+	for (int32_t end_tick = EA_WINDOW_TICKS; end_tick > 0; end_tick -= ticks_per_bucket)
 	{
 		const int32_t start_tick = end_tick - ticks_per_bucket > 0 ? end_tick - ticks_per_bucket : 0;
 		int32_t keyboard = 0;

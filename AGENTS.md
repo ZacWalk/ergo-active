@@ -17,7 +17,7 @@ Arguments after a build command go to `cmake --build`, and after a test command 
 | One test, after a build | `ctest --preset debug -R ergo-active-dashboard` (`linux-debug`, `macos-debug` elsewhere) |
 | One case | `build\debug\ergo-active_tests.exe --data tests "dashboard.unknown_activity"`; `--list` names them |
 | Sanitizers | `.\dd.ps1 asan -L headless` (AddressSanitizer, and fatal UBSan with GCC) |
-| Format | `.\dd.ps1 fmt` (`src` only) |
+| Format | `.\dd.ps1 fmt` (`src` and `tests`) |
 | Analysis, after a Debug build | `pwsh ..\tools\analyze.ps1 -Project ergo-active`; `-Tidy` runs `.clang-tidy` instead |
 | Icons | `python tools\generate_icon.py` rewrites `src\res`'s icons; `--check` compares without writing |
 | Remove the builds | `.\dd.ps1 clean` |
@@ -27,9 +27,11 @@ Arguments after a build command go to `cmake --build`, and after a test command 
 
 - `src/app.c` owns state, the timer, tray and instance lock; `src/main.c` starts the platform.
 - `src/views.c` owns view definitions, commands and the tray menu; `src/agent.c` owns the MCP tools.
-- `src/dashboard.c` owns reminder policy; `src/model.c` owns storage and scoring; `src/chart.c` draws the charts.
+- `src/dashboard.c` owns reminder policy; `src/model.c` owns the input model, storage and scoring; `src/chart.c` draws
+  the charts.
+- `src/saver.c` is the writer: the periodic saves, made on a strand and posted back to the dashboard.
 - `src/services.c` fills `ea_host` for persistence and time; `src/native.h` is the platform-specific input seam.
-- `tests/`: one program, `ergo-active_tests`, runs the suites `usage` and `dashboard` over `memory_host.h`, an
+- `tests/`: one program, `ergo-active_tests`, runs the suites `usage`, `dashboard` and `input` over `memory_host.h`, an
   `ea_host` in memory. `test_mcp_session.py` drives an agent session; `run-until-term.sh` and `manifest.cmake` are the
   offscreen and manifest tests.
 - `tools/generate_icon.py` generates `src/res` with `iconlib.py`; `include/dd.h` and `tests/dd_test.h` are dd's copies.
@@ -42,8 +44,8 @@ Arguments after a build command go to `cmake --build`, and after a test command 
   `ea_host`, which `services.c` fills and `tests/memory_host.h` fakes. Put behaviour there, and test it there.
 - **System calls are fenced** in `native_*.c`, the only files with a system header or a platform test; what any
   application could use belongs in libdesktop ([c.md](../dd/docs/c.md#the-operating-system-and-fenced-files)).
-- **Thread hand-off**: `receive_signal` only posts to the dashboard; it never calls the UI
-  ([design.md](docs/design.md#lifetime-and-storage)).
+- **Thread hand-off**: `receive_signal` only posts to the dashboard; it never calls the UI. The writer in `saver.c` posts
+  each save's outcome to the dashboard's view, and the loop applies it ([design.md](docs/design.md#lifetime-and-storage)).
 - **Sampling**: `ea_period` samples only once a period has elapsed. Keep missed periods, unknown input and lock
   distinct ([design.md](docs/design.md#from-activity-to-reminders)).
 - **One instance**: the lock is `ergo-active`, and a second copy sends `ergo-active-show-window` and quits. Never look
@@ -74,8 +76,8 @@ Arguments after a build command go to `cmake --build`, and after a test command 
 ## Before finishing
 
 1. Build: `.\dd.ps1 build`. Warnings are errors.
-2. Test what the change touches: `.\dd.ps1 test-debug -R ergo-active-dashboard` (`-usage`, `-agent`, `-mcp`); then
-   `.\dd.ps1 test`.
+2. Test what the change touches: `.\dd.ps1 test-debug -R ergo-active-dashboard` (`-usage`, `-input`, `-agent`, `-mcp`);
+   then `.\dd.ps1 test`.
 3. Sanitizers, as CI runs them: `.\dd.ps1 asan -L headless`.
 4. Format: `.\dd.ps1 fmt`.
 5. A change to an MCP tool, the view's fields or a command updates [docs/mcp.md](docs/mcp.md) and

@@ -18,7 +18,6 @@ const ea_rgb ea_colors[EA_COLOR_COUNT] = {
 	[EA_COLOR_YELLOW] = {0xE0, 0xA0, 0x20},
 	[EA_COLOR_RED] = {0xE0, 0x40, 0x40},
 	[EA_COLOR_MOUSE] = {0xE8, 0x8D, 0x2A},
-	[EA_COLOR_PIE_OFF] = {0x30, 0x30, 0x42},
 	/* A quarter of the way from the background to green: the break band, and its legend's swatch. */
 	[EA_COLOR_BREAK_BAND] = {0x27, 0x46, 0x3E},
 };
@@ -89,7 +88,7 @@ bool ea_chart_graph(const ea_tick* uses, const uint8_t* break_markers, const int
 		return false;
 	}
 
-	/* The plot holds the whole window the usage keeps - its four hours - however wide it is: each column is the mean of the
+	/* The plot holds the four hours the window shows, however wide it is: each column is the mean of the
 	   ticks it covers, the newest on the right, smoothed by two passes of a box filter. */
 	const size_t columns = (size_t)width;
 	float* column_mouse = dd_arena_alloc_uninit(arena, columns * sizeof(float), 1);
@@ -115,7 +114,7 @@ bool ea_chart_graph(const ea_tick* uses, const uint8_t* break_markers, const int
 		return false;
 	}
 
-	const int32_t ticks = EA_MAX_USES;
+	const int32_t ticks = EA_WINDOW_TICKS;
 	for (int32_t i = 0; i < width; ++i)
 	{
 		const int32_t first = (int32_t)((int64_t)i * ticks / width);
@@ -249,6 +248,9 @@ enum
 	EA_PIE_SEGMENTS = 5
 };
 
+/* The ring of a day with nothing in it yet, which no segment's colour may claim. */
+static const ea_rgb pie_empty = {0x30, 0x30, 0x42};
+
 static ea_rgb pie_lerp(const ea_rgb a, const ea_rgb b, const int32_t t256)
 {
 	return ea_color_blend(a, b, (float)t256 / 255.0f);
@@ -269,33 +271,29 @@ bool ea_chart_pie(const float* segments, const ea_rgb* colors, const size_t coun
 	const int32_t cy = height / 2;
 	ea_rgb ring[EA_PIE_SLOTS];
 	float total = 0.0f;
+	size_t last = 0;
 	for (size_t i = 0; i < count; ++i)
 	{
 		total += segments[i];
-	}
-	if (total <= 0.0f)
-	{
-		total = 1.0f;
+		if (segments[i] > 0.0f)
+		{
+			last = i;
+		}
 	}
 	int32_t slot = 0;
-	for (size_t i = 0; i < count && slot < EA_PIE_SLOTS; ++i)
+	/* The last segment with a share takes what rounding leaves, so one without a share is never drawn. */
+	for (size_t i = 0; total > 0.0f && i <= last && slot < EA_PIE_SLOTS; ++i)
 	{
-		int32_t slots = (int32_t)roundf(segments[i] / total * (float)EA_PIE_SLOTS);
-		if (i == count - 1)
-		{
-			slots = EA_PIE_SLOTS - slot;
-		}
+		const int32_t slots = i == last ? EA_PIE_SLOTS - slot
+		                                : (int32_t)roundf(segments[i] / total * (float)EA_PIE_SLOTS);
 		for (int32_t j = 0; j < slots && slot < EA_PIE_SLOTS; ++j)
 		{
 			ring[slot++] = colors[i];
 		}
 	}
-	if (slot > 0)
+	for (; slot < EA_PIE_SLOTS; ++slot)
 	{
-		for (; slot < EA_PIE_SLOTS; ++slot)
-		{
-			ring[slot] = ring[slot - 1];
-		}
+		ring[slot] = pie_empty;
 	}
 
 	const int32_t outer_r1 = (radius - 1) * (radius - 1);

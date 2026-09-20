@@ -6,6 +6,7 @@
 #define EA_APP_H
 
 #include "dashboard.h"
+#include "saver.h"
 #include "services.h"
 
 #include "libdesktop/draw/textures.h"
@@ -30,7 +31,7 @@ enum
 	EA_MIN_WIDTH = 700,
 	EA_MIN_HEIGHT = 460,
 	EA_APP_ICON_SIZE = 96,
-	EA_PIE_SEGMENTS = 5,
+	EA_PIE_SEGMENTS = 4,
 	EA_CARDS = 4,
 	EA_GRAPH_LEGEND = 3,
 	EA_DELAY_TEXT_BYTES = 64,
@@ -59,6 +60,7 @@ enum
 {
 	EA_POST_SHOW = 1, /* a second launch asked for the window */
 	EA_POST_TRAY,     /* the tray icon: its payload is platform's (shell.h) */
+	EA_POST_SAVED,    /* the writer's outcome of a periodic save: an ea_save_block */
 	EA_TIMER_PERIOD = 1
 };
 
@@ -154,6 +156,7 @@ typedef struct ea_app
 	bool instance_locked; /* this run holds the single-instance lock */
 	bool receiving;       /* this run answers a second launch */
 	bool arenas_ready;
+	uint32_t signal_gate;        /* whether a second launch is taken, read and written atomically: see receive_signal */
 	int32_t tray_level;          /* the urgency the tray icon shows, -1 before any */
 	uint64_t data_version;       /* moves whenever the activity data moves: the pictures are drawn again from it */
 	uint64_t edit_version;       /* the delay's version the edit last showed */
@@ -166,6 +169,7 @@ typedef struct ea_app
 	sys_instance_lock instance_lock;
 	sys_instance_receiver receiver;
 	ea_services services;
+	ea_saver saver;
 	ea_dashboard dashboard;
 	dd_arena scratch;     /* file I/O, saves and the dashboard's own words: restored when each call returns */
 	dd_arena agent_arena; /* what an agent call makes: restored when it returns */
@@ -208,5 +212,7 @@ void ea_apply_tray(void);
 void ea_update_commands(void);
 /* The tray told the view something: its payload as platform's shell.h lays it out. */
 void ea_tray_heard(dd_view_u8 payload);
+/* The writer posted a save's outcome to the view: its payload is the block, which the dashboard applies while current. */
+void ea_saved_heard(dd_view_u8 payload);
 
 #endif
