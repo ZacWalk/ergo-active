@@ -313,7 +313,7 @@ static void test_layout(dd_test* t)
 	DD_EXPECT(t, slider != NULL && edit != NULL);
 	if (slider != NULL && edit != NULL)
 	{
-		DD_EXPECT_EQ_I64(t, 180, slider->width);
+		DD_EXPECT(t, slider->grow > 0);
 		DD_EXPECT_EQ_I64(t, 48, edit->width);
 	}
 	for (uint32_t row = 0; row < v->view.count; ++row)

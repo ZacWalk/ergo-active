@@ -28,7 +28,13 @@ enum
 	EA_AXIS = 3,
 	EA_TICK_HEIGHT = 3,
 	EA_AXIS_MARKS = 4,
-	EA_QUESTION_WIDTH = 420
+	EA_QUESTION_WIDTH = 420,
+	EA_TITLE_WIDTH = 128,
+	EA_SCORE_WIDTH = 84,
+	EA_HEADER_GAP = 8,
+	EA_NOTICE_WIDTH = 420,
+	EA_SLIDER_WIDTH = 180,
+	EA_MICRO_WIDTH = 138
 };
 
 static const char* const pie_labels[EA_PIE_SEGMENTS] = {"Keyboard", "Mouse", "Idle", "Locked", "Off"};
@@ -106,8 +112,14 @@ static const ui_def dashboard_def[] = {
      .pad_y = 4,
      .align = UI_ALIGN_STRETCH,
      .state = (uint32_t)offsetof(ea_dashboard_view, box[20])},
-	{.kind = UI_ROW, .children = 3, .grow = 1, .gap = 8, .state = (uint32_t)offsetof(ea_dashboard_view, box[21])},
+	{.kind = UI_ROW,
+     .children = 3,
+     .grow = 1,
+     .gap = EA_HEADER_GAP,
+     .state = (uint32_t)offsetof(ea_dashboard_view, box[21])},
 	{.kind = UI_LABEL,
+     .id = EA_ID_APP_NAME,
+     .width = EA_TITLE_WIDTH,
      .state = (uint32_t)offsetof(ea_dashboard_view, label[0]),
      .text = DD_STR("ergo-active"),
      .style = UI_TEXT_HEADING},
@@ -122,6 +134,7 @@ static const ui_def dashboard_def[] = {
      .flags = UI_WRAP},
 	{.kind = UI_LABEL,
      .id = EA_ID_SCORE,
+     .width = EA_SCORE_WIDTH,
      .state = (uint32_t)offsetof(ea_dashboard_view, label[2]),
      .buffer = (uint32_t)offsetof(ea_dashboard_view, score_text),
      .capacity = EA_CARD_TEXT_BYTES,
@@ -436,7 +449,7 @@ static const ui_def dashboard_def[] = {
      .style = UI_TEXT_MUTED},
 	{.kind = UI_SLIDER,
      .id = EA_ID_SLIDER,
-     .width = 180,
+     .grow = 1,
      .height = 28,
      .state = (uint32_t)offsetof(ea_dashboard_view, slider),
      .text = DD_STR("Break interval (minutes)"),
@@ -455,12 +468,12 @@ static const ui_def dashboard_def[] = {
 	{.kind = UI_SPACER, .width = 12, .state = (uint32_t)offsetof(ea_dashboard_view, spacer[30])},
 	{.kind = UI_LABEL,
      .id = EA_ID_MICRO,
-     .width = 138,
+     .width = EA_MICRO_WIDTH,
      .state = (uint32_t)offsetof(ea_dashboard_view, label[26]),
      .buffer = (uint32_t)offsetof(ea_dashboard_view, micro_text),
      .capacity = EA_CARD_TEXT_BYTES,
      .style = UI_TEXT_MUTED},
-	{.kind = UI_SPACER, .grow = 1, .state = (uint32_t)offsetof(ea_dashboard_view, spacer[31])},
+	{.kind = UI_SPACER, .width = 8, .state = (uint32_t)offsetof(ea_dashboard_view, spacer[31])},
 	{.kind = UI_BUTTON,
      .id = EA_ID_HIDE,
      .width = 96,
@@ -878,6 +891,17 @@ uint32_t ea_dashboard_heard(void* ctx, ui_view* view, const ui_event* e, ui_repl
 	switch (e->type)
 	{
 	case UI_EV_OPENED: (void)ui_view_timer(view, EA_TIMER_PERIOD, EA_PERIOD_MS); return UI_DONE;
+	case UI_EV_RESIZED:
+	{
+		const ea_dashboard_view* v = &a->dashboard_view;
+		const float header = v->box[21].control.bounds.width;
+		const float controls = v->slider.control.bounds.width + v->label[26].control.bounds.width;
+		/* Reserve the reminder and slider first. The tray action, when installed, already took its share. */
+		ui_show(view, EA_ID_SCORE, header >= EA_NOTICE_WIDTH + EA_HEADER_GAP + EA_SCORE_WIDTH);
+		ui_show(view, EA_ID_APP_NAME, header >= EA_NOTICE_WIDTH + 2 * EA_HEADER_GAP + EA_SCORE_WIDTH + EA_TITLE_WIDTH);
+		ui_show(view, EA_ID_MICRO, controls >= EA_SLIDER_WIDTH + EA_MICRO_WIDTH);
+		return UI_DONE;
+	}
 	case UI_EV_TIMER:
 		if (e->id == EA_TIMER_PERIOD)
 		{
