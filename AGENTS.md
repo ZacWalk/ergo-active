@@ -78,11 +78,11 @@ Arguments after a build command go to `cmake --build`, and after a test command 
 1. Build: `.\dd.ps1 build`. Warnings are errors.
 2. Test what the change touches: `.\dd.ps1 test-debug -R ergo-active-dashboard` (`-usage`, `-input`, `-agent`, `-mcp`);
    then `.\dd.ps1 test`.
-3. Sanitizers, as CI runs them: `.\dd.ps1 asan -L headless`.
+3. Sanitizers, which CI does not run: `.\dd.ps1 asan -L headless`.
 4. Format: `.\dd.ps1 fmt`.
 5. A change to an MCP tool, the view's fields or a command updates [docs/mcp.md](docs/mcp.md) and
    `tests/test_mcp_session.py`.
-6. Report the commands you ran, what failed, and the platforms you did not check: CI builds Windows alone.
+6. Report the commands you ran, what failed, and the platforms you did not check: CI builds Windows Release alone.
 
 ## Documents
 
