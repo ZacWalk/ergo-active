@@ -1,7 +1,7 @@
-// app-services.h - Neutral seams between the dashboard and Windows services.
+// app-services.h - Neutral seams between the dashboard and the system's services.
 //
-// The dashboard talks to these small contracts. Their Win32 monitoring
-// implementation lives in win-services.h; generic files, settings, clipboard
+// The dashboard talks to these small contracts. Their monitoring implementations
+// live in win-services.h and linux-services.h; generic files, settings, clipboard
 // and tray behavior belongs to libdesktop's platform layer.
 
 #pragma once
@@ -16,6 +16,8 @@ struct input_sample
 {
 	int64_t mouse = 0;
 	int64_t keyboard = 0;
+	// False where the system does not report other programs' input: the sample says nothing of use or rest.
+	bool known = true;
 };
 
 struct input_monitor

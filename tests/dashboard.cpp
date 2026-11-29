@@ -8,7 +8,11 @@
 #include "desktop-services.h"
 #include "ui-frame.h"
 
+#include <algorithm>
 #include <cstdio>
+#include <filesystem>
+#include <string_view>
+#include <system_error>
 #include <unordered_map>
 
 namespace
@@ -163,17 +167,27 @@ namespace
 			this->restore = std::move(on_restore);
 			this->context_menu = std::move(on_context_menu);
 			this->end_session = std::move(on_end_session);
-			return true;
+			return installs;
 		}
 		void uninstall() override {}
 		void update_urgency(int) override {}
 		void update_tooltip(std::string_view) override {}
 		void show_balloon(std::string_view, std::string_view, std::string_view) override {}
 		std::string diagnostics() const override { return {}; }
+		bool installs = true;
 		std::function<void()> restore;
 		std::function<void(core::pointi, bool)> context_menu;
 		std::function<void()> end_session;
 	};
+
+	std::string rendered_text(const main_frame& frame)
+	{
+		ui::test::fake_measure_context measure;
+		frame.content()->layout(measure, {0, 0, 880, 460});
+		ui::test::fake_draw_context draw({0, 0, 880, 460});
+		frame.content()->render(draw, {});
+		return draw.drawn_text();
+	}
 
 	void test_ui_render_and_edit_model()
 	{
@@ -196,6 +210,18 @@ namespace
 		check(draw.drawn_text().find("ergo-active") != std::string::npos &&
 		          draw.drawn_text().find("ACTIVE TODAY") != std::string::npos && !draw.fills.empty(),
 		      "the content paint retains the dashboard title, cards and surfaces");
+		const auto drew = [&draw](const std::string_view text)
+		{
+			return std::count_if(draw.texts.begin(), draw.texts.end(),
+			                     [text](const auto& t) { return t.text == text; });
+		};
+		check(drew("Keyboard") == 1 && drew("Mouse") == 1 && drew("Break") == 1,
+		      "the activity graph has a legend for its keyboard, mouse and break colours");
+		check(drew("30m") == 1 && drew("1h") == 1 && drew("2h") == 1 && drew("3h") == 1,
+		      "the activity graph marks its whole four hours at the default size");
+		check(std::any_of(draw.texts.begin(), draw.texts.end(),
+		                  [](const auto& t) { return t.text.starts_with("Idle "); }),
+		      "the pie calls time at the machine without input idle");
 		const auto expected = dashboard_layout::measure(content_bounds.width(), content_bounds.height(), 1.0);
 		const auto in_content = [&](const dashboard_rect& rect)
 		{
@@ -215,9 +241,9 @@ namespace
 		ui::edit_styles styles;
 		styles.number = true;
 		styles.select_all_on_focus = true;
-		auto edit = ui::make_edit(styles, "50", [](const std::string&) {});
+		auto edit = ui::text_input("50", {}, styles);
 		edit->layout(measure, {10, 10, 58, 34});
-		check(edit->window_text() == "50", "ui::edit keeps its owner-provided text");
+		check(edit->text() == "50", "ui::edit keeps its owner-provided text");
 	}
 
 	void test_sampling_flush_and_session_events()
@@ -277,6 +303,55 @@ namespace
 		      "dashboard teardown flushes through still-live fake services");
 	}
 
+	void test_unknown_activity()
+	{
+		std::printf("activity the system does not report\n");
+		fake_store store;
+		fake_input input;
+		input.next.known = false;
+		fake_uptime uptime;
+		fake_session session;
+		fake_settings settings;
+		fake_clipboard clipboard;
+		fake_tray tray;
+		main_frame frame(store, input, uptime, session, settings, clipboard, tray);
+		const int ticks = usage_data::ThreeMinutes + 2;
+		for (int tick = 1; tick <= ticks; ++tick)
+		{
+			uptime.now = static_cast<uint64_t>(tick) * 10'000;
+			frame.on_timer();
+		}
+		check(input.samples == ticks && frame.test_idle_ticks() == 0 && frame.test_break_count() == 0,
+		      "unknown activity is recorded neither as rest nor as a break");
+		check(rendered_text(frame).find("does not report keyboard and mouse activity") != std::string::npos,
+		      "the dashboard says that activity is unknown");
+	}
+
+	void test_without_a_tray()
+	{
+		std::printf("no tray\n");
+		fake_store store;
+		fake_input input;
+		input.next.keyboard = 1;
+		fake_uptime uptime;
+		fake_session session;
+		fake_settings settings;
+		fake_clipboard clipboard;
+		fake_tray tray;
+		tray.installs = false;
+		main_frame frame(store, input, uptime, session, settings, clipboard, tray);
+		frame.attach(ui::no_frame());
+		check(!frame.tray_available() && !frame.test_hide_offered(), "with no tray the dashboard is not hidden to one");
+		// Work without a break until one is overdue past the default 50 minute interval.
+		for (int tick = 1; tick <= 56 * usage_data::TimerGap; ++tick)
+		{
+			uptime.now = static_cast<uint64_t>(tick) * 10'000;
+			frame.on_timer();
+		}
+		check(rendered_text(frame).find("Take a break!") != std::string::npos,
+		      "an overdue break is shown in the dashboard");
+	}
+
 	void test_shared_controls_and_policy_state()
 	{
 		std::printf("shared controls and close policy\n");
@@ -291,6 +366,7 @@ namespace
 		frame.test_editor_changed("30 ");
 		check(frame.test_editor_text() == "30" && frame.test_delay_value() == 30,
 		      "pasting whitespace into the delay box keeps only digits");
+		check(frame.test_slider_value() == 30, "the slider follows the value typed into the box");
 		frame.test_mark_session_ending();
 		check(frame.test_take_skip_close_prompt(), "session ending bypasses the user-close prompt");
 		main_frame explicit_exit(store, input, uptime, session, settings, clipboard, tray);
@@ -303,11 +379,11 @@ namespace
 		edit_styles.number = true;
 		edit_styles.select_all_on_focus = true;
 		std::string edit_value;
-		auto edit = ui::make_edit(edit_styles, "50", [&](const std::string& value) { edit_value = value; });
+		auto edit = ui::text_input("50", [&](const std::string& value) { edit_value = value; }, edit_styles);
 		edit->layout(host.measure_context, {0, 0, 80, 24});
 		edit->found(input_manager, {}, true);
 		edit->on_focus(true, true);
-		edit->on_mouse_down({8, 8}, {});
+		edit->on_pointer_down({.loc = {8, 8}, .keys = {}});
 		edit->on_text("9");
 		check(edit_value.size() > 1 && edit_value.find('9') != std::string::npos,
 		      "clicking the shared edit places the caret instead of replacing all text");
@@ -316,14 +392,14 @@ namespace
 		check(edit_value.find('x') == std::string::npos, "the shared numeric edit rejects non-digit text");
 
 		std::vector<bool> slider_tracking;
-		auto slider = ui::make_slider(20, 120, [&](int, bool tracking) { slider_tracking.push_back(tracking); });
+		auto slider = ui::slider(20, 20, 120, [&](int, bool tracking) { slider_tracking.push_back(tracking); });
 		slider->layout(host.measure_context, {0, 0, 180, 28});
 		slider->found(input_manager, {}, true);
-		slider->on_mouse_down({20, 14}, {});
-		slider->on_mouse_move({160, 14}, true);
-		slider->on_mouse_up({160, 14}, {});
+		slider->on_pointer_down({.loc = {20, 14}, .keys = {}});
+		slider->on_pointer_move({.loc = {160, 14}, .keys = {}, .captured = true});
+		slider->on_pointer_up({.loc = {160, 14}, .keys = {}});
 		check(slider_tracking.size() >= 2 && slider_tracking.front() && !slider_tracking.back(),
-		      "slider drag reports capture-time and release changes through ui::trackbar");
+		      "slider drag reports capture-time and release changes through ui::slider_control");
 	}
 
 	void test_shared_publication_failures()
@@ -342,6 +418,22 @@ namespace
 		check(!result.success() && !result.result.error_message.empty(), "atomic-file failure returns a diagnostic");
 		platform::test_set_atomic_file_failure(platform::atomic_file_test_failure::none);
 	}
+	// -data: hands the store a folder of its own, which it keeps its files in instead of the user's.
+	void test_data_folder()
+	{
+		std::printf("a data folder of its own\n");
+		const auto folder = std::filesystem::absolute("ergo-active-test-data");
+		std::error_code ignored;
+		std::filesystem::remove_all(folder, ignored);
+		const auto utf8 = folder.u8string();
+		const desktop_activity_store store(true, core::folder_path(std::string(utf8.begin(), utf8.end())));
+		const bool wrote = store.ready() && store.write_text_atomic("history.csv", "date\n").success;
+		std::string read;
+		check(wrote && store.read_text("history.csv", read) && read == "date\n" &&
+		          std::filesystem::exists(folder / "history.csv"),
+		      "a store given a folder keeps its files there");
+		std::filesystem::remove_all(folder, ignored);
+	}
 }
 
 int main()
@@ -352,8 +444,11 @@ int main()
 	test_ui_render_and_edit_model();
 	test_sampling_flush_and_session_events();
 	test_frame_teardown_flushes();
+	test_unknown_activity();
+	test_without_a_tray();
 	test_shared_controls_and_policy_state();
 	test_shared_publication_failures();
+	test_data_folder();
 	std::printf("\n%s (%d checks)\n", failures == 0 ? "all checks passed" : "there were failures", checks);
 	return failures == 0 ? 0 : 1;
 }

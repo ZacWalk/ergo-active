@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+title: "ergo-active"
+message: "If you use this software, please cite it using the metadata from this file."
+type: software
+authors:
+  - given-names: "Zac"
+    family-names: "Walker"
+    alias: "ZacWalk"
+    website: "https://github.com/ZacWalk"
+repository-code: "https://github.com/ZacWalk/ergo-active"
+abstract: >-
+  ergo-active is a small break reminder for Windows x64 and Linux. It monitors
+  keyboard and mouse activity, keeps a rolling activity window, runs from the
+  system tray on Windows, and reminds you to take regular breaks.
+keywords:
+  - "break reminder"
+  - "ergonomics"
+  - "activity monitoring"
+  - "Windows"
+  - "Linux"
+license: MIT

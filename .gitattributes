@@ -2,5 +2,7 @@
 /dd.ps1 -text linguist-vendored
 /.dd/** -text linguist-vendored
 /tools/generate_icon.py text eol=lf
+/tests/run-until-term.sh text eol=lf
 /tools/iconlib.py -text linguist-vendored
 /src/res/ergo-active.ico -text
+/src/res/app-icon.bmp -text
