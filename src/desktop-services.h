@@ -20,7 +20,7 @@
 #include <string_view>
 #include <vector>
 
-class desktop_activity_store final : public activity_store
+class desktop_activity_store final
 {
 public:
 	// The user's application data, or `folder` where one is given. One that does not save reads the files and leaves
@@ -48,7 +48,7 @@ public:
 		_ready = true;
 	}
 
-	activity_store_read_result read_text(const std::string_view name, std::string& value) const override
+	activity_store_read_result read_text(const std::string_view name, std::string& value) const
 	{
 		std::vector<uint8_t> bytes;
 		const auto result = read_bytes(name, bytes);
@@ -57,23 +57,22 @@ public:
 		return result;
 	}
 
-	activity_store_result write_text_atomic(const std::string_view name, const std::string_view value) const override
+	activity_store_result write_text_atomic(const std::string_view name, const std::string_view value) const
 	{
 		return write_bytes(name, {reinterpret_cast<const uint8_t*>(value.data()), value.size()});
 	}
 
-	activity_store_read_result read_binary(const std::string_view name, std::vector<uint8_t>& value) const override
+	activity_store_read_result read_binary(const std::string_view name, std::vector<uint8_t>& value) const
 	{
 		return read_bytes(name, value);
 	}
 
-	activity_store_result write_binary_atomic(const std::string_view name,
-	                                          const std::span<const uint8_t> value) const override
+	activity_store_result write_binary_atomic(const std::string_view name, const std::span<const uint8_t> value) const
 	{
 		return write_bytes(name, value);
 	}
 
-	int64_t seconds_since_written(const std::string_view name) const override
+	int64_t seconds_since_written(const std::string_view name) const
 	{
 		const auto path = file_path(name);
 		const auto age = platform::file_age_seconds(path);
@@ -150,19 +149,19 @@ private:
 	}
 };
 
-class desktop_settings final : public settings_store
+class desktop_settings final
 {
 public:
 	// The break interval, a whole number of minutes in the process's settings: on Windows the HKCU\Software\ergo-active
 	// key every release has kept it in, as a DWORD, where it is there. What an agent session writes there libdesktop
 	// keeps in memory, so a session changes nothing the user's next start finds.
-	int load_delay(const int minimum, const int maximum, const int fallback) const override
+	int load_delay(const int minimum, const int maximum, const int fallback) const
 	{
 		if (const auto delay = platform::settings()->get<int>({}, "Delay")) return std::clamp(*delay, minimum, maximum);
 		return fallback;
 	}
 
-	bool save_delay(const int delay) const override
+	bool save_delay(const int delay) const
 	{
 		if (platform::settings()->write({}, "Delay", delay))
 		{
@@ -174,50 +173,50 @@ public:
 		return false;
 	}
 
-	std::string diagnostics() const override { return _diagnostic; }
+	std::string diagnostics() const { return _diagnostic; }
 
 private:
 	mutable std::string _diagnostic;
 };
 
 // Whether the screen is locked, as the system says each time it is asked: a locked session counts as time away.
-class desktop_session_state final : public session_monitor
+class desktop_session_state final
 {
 public:
-	void poll() override { _locked = platform::is_screen_locked(); }
-	bool is_locked() const override { return _locked; }
-	void set_locked(const bool locked) override { _locked = locked; }
+	void poll() { _locked = platform::is_screen_locked(); }
+	bool is_locked() const { return _locked; }
+	void set_locked(const bool locked) { _locked = locked; }
 
 private:
 	bool _locked = false;
 };
 
-class desktop_clipboard final : public clipboard_service
+class desktop_clipboard final
 {
 public:
-	std::string text() const override
+	std::string text() const
 	{
 		if (const auto value = platform::clipboard_text()) return *value;
 		return {};
 	}
 
-	bool set_text(const std::string_view value) override { return platform::set_clipboard(value); }
+	bool set_text(const std::string_view value) { return platform::set_clipboard(value); }
 };
 
-class desktop_uptime final : public uptime_service
+class desktop_uptime final
 {
 public:
-	uint64_t milliseconds() override { return static_cast<uint64_t>(std::max<int64_t>(0, core::now_ms())); }
+	uint64_t milliseconds() { return static_cast<uint64_t>(std::max<int64_t>(0, core::now_ms())); }
 };
 
-class desktop_tray final : public tray_service
+class desktop_tray final
 {
 public:
 	// One that is not shown installs nothing, so the dashboard reminds in its window.
 	explicit desktop_tray(const bool shown = true) : _shown(shown) {}
 
 	bool install(std::function<void()> restore, std::function<void(core::pointi, bool)> context_menu,
-	             std::function<void()> end_session) override
+	             std::function<void()> end_session)
 	{
 		if (!_shown)
 		{
@@ -255,13 +254,13 @@ public:
 		return true;
 	}
 
-	void uninstall() override
+	void uninstall()
 	{
 		if (_service) _service->hide();
 		_service.reset();
 	}
 
-	void update_urgency(const int level) override
+	void update_urgency(const int level)
 	{
 		if (!_service) return;
 		if (level == _current_urgency) return;
@@ -276,12 +275,12 @@ public:
 		else _current_urgency = level;
 	}
 
-	void update_tooltip(const std::string_view text) override
+	void update_tooltip(const std::string_view text)
 	{
 		if (_service && !_service->set_tooltip(text)) _diagnostic = _service->diagnostics();
 	}
 
-	void show_balloon(const std::string_view title, const std::string_view message, const std::string_view tip) override
+	void show_balloon(const std::string_view title, const std::string_view message, const std::string_view tip)
 	{
 		if (!_service) return;
 		_service->set_tooltip(tip);
@@ -289,7 +288,7 @@ public:
 			_diagnostic = _service->diagnostics();
 	}
 
-	std::string diagnostics() const override { return _diagnostic; }
+	std::string diagnostics() const { return _diagnostic; }
 
 private:
 	static constexpr int IconSize = 16;

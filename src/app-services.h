@@ -1,15 +1,17 @@
-// app-services.h - Neutral seams between the dashboard and the system's services.
+// app-services.h - Compile-time C++20 concept seams between the dashboard and the system's services.
 //
-// The dashboard talks to these small contracts. Their monitoring implementations
-// live in win-services.h and linux-services.h; generic files, settings, clipboard
+// The dashboard talks to these small concepts with zero virtual dispatch. Their monitoring
+// implementations live in win-services.h and linux-services.h; generic files, settings, clipboard
 // and tray behavior belongs to libdesktop's platform layer.
 
 #pragma once
 
 #include "libdesktop/core.h"
 
+#include <concepts>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <string_view>
 
 struct input_sample
@@ -20,50 +22,57 @@ struct input_sample
 	bool known = true;
 };
 
-struct input_monitor
-{
-	virtual ~input_monitor() = default;
-	virtual input_sample sample() = 0;
+template <class T>
+concept input_monitor_like = requires(T& m) {
+	{ m.sample() } -> std::same_as<input_sample>;
 };
 
-struct uptime_service
-{
-	virtual ~uptime_service() = default;
-	virtual uint64_t milliseconds() = 0;
+template <class T>
+concept uptime_service_like = requires(T& u) {
+	{ u.milliseconds() } -> std::convertible_to<uint64_t>;
 };
 
-struct session_monitor
-{
-	virtual ~session_monitor() = default;
-	virtual void poll() {}
-	virtual bool is_locked() const = 0;
-	virtual void set_locked(bool) {}
+template <class T>
+concept session_monitor_like = requires(T& s, const T& cs, bool locked) {
+	s.poll();
+	{ cs.is_locked() } -> std::convertible_to<bool>;
+	s.set_locked(locked);
 };
 
-struct settings_store
-{
-	virtual ~settings_store() = default;
-	virtual int load_delay(int minimum, int maximum, int fallback) const = 0;
-	virtual bool save_delay(int delay) const = 0;
-	virtual std::string diagnostics() const = 0;
+template <class T>
+concept settings_store_like = requires(const T& s, int min_v, int max_v, int fallback, int delay) {
+	{ s.load_delay(min_v, max_v, fallback) } -> std::convertible_to<int>;
+	{ s.save_delay(delay) } -> std::convertible_to<bool>;
+	{ s.diagnostics() } -> std::convertible_to<std::string>;
 };
 
-struct clipboard_service
-{
-	virtual ~clipboard_service() = default;
-	virtual std::string text() const = 0;
-	virtual bool set_text(std::string_view text) = 0;
+template <class T>
+concept clipboard_service_like = requires(T& c, const T& cc, std::string_view sv) {
+	{ cc.text() } -> std::convertible_to<std::string>;
+	{ c.set_text(sv) } -> std::convertible_to<bool>;
 };
 
-struct tray_service
-{
-	virtual ~tray_service() = default;
+template <class T>
+concept tray_service_like = requires(T& t, const T& ct, std::function<void()> restore,
+                                     std::function<void(core::pointi, bool)> menu, std::function<void()> end_session,
+                                     int level, std::string_view sv) {
+	{ t.install(std::move(restore), std::move(menu), std::move(end_session)) } -> std::convertible_to<bool>;
+	t.uninstall();
+	t.update_urgency(level);
+	t.update_tooltip(sv);
+	t.show_balloon(sv, sv, sv);
+	{ ct.diagnostics() } -> std::convertible_to<std::string>;
+};
 
-	virtual bool install(std::function<void()> restore, std::function<void(core::pointi, bool)> context_menu,
-	                     std::function<void()> end_session) = 0;
-	virtual void uninstall() = 0;
-	virtual void update_urgency(int level) = 0;
-	virtual void update_tooltip(std::string_view text) = 0;
-	virtual void show_balloon(std::string_view title, std::string_view message, std::string_view tip) = 0;
-	virtual std::string diagnostics() const = 0;
+template <class Input, class Uptime, class Session, class Settings, class Clipboard, class Tray>
+	requires input_monitor_like<Input> && uptime_service_like<Uptime> && session_monitor_like<Session> &&
+             settings_store_like<Settings> && clipboard_service_like<Clipboard> && tray_service_like<Tray>
+struct dashboard_services
+{
+	using input_type = Input;
+	using uptime_type = Uptime;
+	using session_type = Session;
+	using settings_type = Settings;
+	using clipboard_type = Clipboard;
+	using tray_type = Tray;
 };

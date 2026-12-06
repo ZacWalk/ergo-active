@@ -2,43 +2,97 @@
   "version": "2.0.0",
   "tasks": [
     {
-      "label": "Build Debug Win32",
-      "type": "shell",
-      "command": "C:\\Program Files\\Microsoft Visual Studio\\18\\Enterprise\\MSBuild\\Current\\Bin\\MSBuild.exe",
+      "label": "Build ergo-active (Debug)",
+      "type": "process",
+      "command": "${workspaceFolder}/dd",
       "args": [
-        "ErgoActive.sln",
-        "/t:Build",
-        "/p:Configuration=Debug",
-        "/p:Platform=x64",
-        "/m",
-        "/nologo"
+        "debug"
       ],
       "options": {
         "cwd": "${workspaceFolder}"
       },
-      "hide": true,
-      "problemMatcher": "$msCompile"
-    },
-    {
-      "label": "Build Debug x64",
-      "type": "shell",
-      "command": "C:\\Program Files\\Microsoft Visual Studio\\18\\Enterprise\\MSBuild\\Current\\Bin\\MSBuild.exe",
-      "args": [
-        "ErgoActive.sln",
-        "/t:Build",
-        "/p:Configuration=Debug",
-        "/p:Platform=x64",
-        "/m",
-        "/nologo"
+      "problemMatcher": [
+        "$gcc"
       ],
-      "options": {
-        "cwd": "${workspaceFolder}"
+      "windows": {
+        "command": "powershell.exe",
+        "args": [
+          "-NoProfile",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-File",
+          "${workspaceFolder}/dd.ps1",
+          "debug"
+        ],
+        "problemMatcher": [
+          "$msCompile"
+        ]
       },
       "group": {
         "kind": "build",
         "isDefault": true
+      }
+    },
+    {
+      "label": "Build ergo-active (Release)",
+      "type": "process",
+      "command": "${workspaceFolder}/dd",
+      "args": [
+        "release"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
       },
-      "problemMatcher": "$msCompile"
+      "problemMatcher": [
+        "$gcc"
+      ],
+      "windows": {
+        "command": "powershell.exe",
+        "args": [
+          "-NoProfile",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-File",
+          "${workspaceFolder}/dd.ps1",
+          "release"
+        ],
+        "problemMatcher": [
+          "$msCompile"
+        ]
+      },
+      "group": "build"
+    },
+    {
+      "label": "Test ergo-active",
+      "type": "process",
+      "command": "${workspaceFolder}/dd",
+      "args": [
+        "test"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [
+        "$gcc"
+      ],
+      "windows": {
+        "command": "powershell.exe",
+        "args": [
+          "-NoProfile",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-File",
+          "${workspaceFolder}/dd.ps1",
+          "test"
+        ],
+        "problemMatcher": [
+          "$msCompile"
+        ]
+      },
+      "group": {
+        "kind": "test",
+        "isDefault": true
+      }
     }
   ]
 }

@@ -8,12 +8,24 @@ set -u
 pid=$!
 
 # Still running: not ended, nor a zombie waiting to be reaped.
-running() { grep -q '^State:[[:space:]]*[^Z]' "/proc/$pid/status" 2>/dev/null; }
+running() {
+	if [ -r "/proc/$pid/status" ]; then
+		grep -q '^State:[[:space:]]*[^Z]' "/proc/$pid/status" 2>/dev/null
+	else
+		state=$(ps -o state= -p "$pid" 2>/dev/null | tr -d '[:space:]')
+		[ -n "$state" ] && [ "${state#Z}" = "$state" ]
+	fi
+}
 
-# SIGTERM, signal 15, is bit 14 of the mask of signals the process has a handler for.
+# SIGTERM, signal 15, is bit 14 of the mask of signals the process has a handler for on Linux.
+# On macOS/BSD without /proc, allow the process a brief startup window before sending SIGTERM.
 handles_term() {
-	mask=$(sed -n 's/^SigCgt:[[:space:]]*//p' "/proc/$pid/status" 2>/dev/null)
-	[ -n "$mask" ] && [ $((0x$mask & 0x4000)) -ne 0 ]
+	if [ -r "/proc/$pid/status" ]; then
+		mask=$(sed -n 's/^SigCgt:[[:space:]]*//p' "/proc/$pid/status" 2>/dev/null)
+		[ -n "$mask" ] && [ $((0x$mask & 0x4000)) -ne 0 ]
+	else
+		[ "$tries" -ge 5 ]
+	fi
 }
 
 fail() {

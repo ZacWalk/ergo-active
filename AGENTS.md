@@ -7,24 +7,25 @@ describes what it does and how to build it.
 ## Build and test
 
 - Build and test with `CMAKE_BUILD_PARALLEL_LEVEL=2`, through
-  `.\dd.ps1 test --label ergo-active`. Never run an unfiltered `.\dd.ps1 test`
-  or launch the app: both start the dashboard, and a second instance signals
+  `.\dd.ps1 test -L ergo-active` (or `./dd test -L ergo-active` on Linux/macOS).
+  Never launch the app (`.\dd.ps1 run`): a second instance signals
   the user's running one to show itself.
-- dd builds no GUI application on Linux. There build and test with CMake's
-  `linux-debug` and `linux-release` presets and `ctest --preset <preset> -L
-  ergo-active`. Its `ergo_active_offscreen` starts the dashboard over SDL's
+- On Linux and macOS, `./dd build` and `./dd test -L ergo-active` drive CMake's
+  `linux-debug`/`linux-release` and `macos-debug`/`macos-release` presets. Its
+  `ergo_active_offscreen` starts the dashboard over SDL's
   offscreen driver with runtime, settings and data folders of its own, so it
   neither shows a window nor signals a running reminder; launch it no other way.
-- `ergo_active_agent` is libdesktop's smoke test of the agent session (`-mcp`,
-  [libdesktop's docs/agent.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/agent.md)),
+- `ergo_active_agent` and `ergo_active_mcp` test the MCP server (`-mcp`,
+  [docs/mcp.md](docs/mcp.md) and
+  [libdesktop's docs/mcp.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/mcp.md)),
   safe beside a running reminder on both systems: a session takes no instance
   lock, neither signalling the reminder nor answering its signal, and it saves
   nothing and installs no tray, as `desktop_activity_store` and `desktop_tray`
   are made for it and libdesktop keeps what it writes to the settings in
   memory, so it reminds in its window.
-- `dd.ps1` and `.dd/` are vendored [dd](https://github.com/ZacWalk/dd), with
-  their hashes in [docs/dd-upstream.json](docs/dd-upstream.json); do not edit
-  them. Project settings belong in `dd.psd1`.
+- `dd.ps1` (Windows) and `./dd` (Linux/macOS) are thin local wrappers over
+  `CMakePresets.json`; pinned dependencies are declared in
+  `cmake/dd-dependencies.json` and fetched by `cmake/dependencies.cmake`.
 - libdesktop is pinned in `cmake/dd-dependencies.json`, the one record of it; a
   sibling `..\libdesktop` checkout is built in its place when present.
 - Every target builds with no warnings, at `/W4` with MSVC and `-Wall -Wextra`
@@ -43,7 +44,11 @@ Each source file in `src/` belongs to one layer:
   platform-neutral activity model and file formats, control layout, reminder
   policy, and the service contracts the dashboard talks to.
 - `ui-frame.h`, `main.cpp` – the dashboard's menus, content and logic, and the
-  application lifecycle on libdesktop's `ui::shell`.
+  application lifecycle on libdesktop's `ui::shell`. The dashboard,
+  `main_frame`, is the content under the menu bar: the shell's tree owns it,
+  it owns its canvas, slider and numeric editor, and it knows the window by its
+  id. The application makes the services before it and reaches it through
+  `content()`; nothing keeps a pointer to it.
 - `desktop-services.h` – adapters from those contracts to libdesktop's
   app-data, file, settings, clipboard, tray and screen-lock services.
 - `win-services.h` – the only Windows code: `GetLastInputInfo`. No other file

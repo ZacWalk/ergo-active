@@ -1,6 +1,8 @@
 // Headless dashboard geometry, rendering, service and policy checks.
 
 #include "libdesktop/platform.h"
+#include "libdesktop/ui/edit_model.h"
+#include "libdesktop/ui/input_manager.h"
 #include "libdesktop/ui/test_support.h"
 
 #include "dashboard-layout.h"
@@ -74,36 +76,36 @@ namespace
 		      "tray urgency follows the configured interval");
 	}
 
-	class fake_store final : public activity_store
+	class fake_store final
 	{
 	public:
-		activity_store_read_result read_text(std::string_view name, std::string& value) const override
+		activity_store_read_result read_text(std::string_view name, std::string& value) const
 		{
 			const auto found = text.find(std::string(name));
 			if (found == text.end()) return {false, true, {}};
 			value = found->second;
 			return {};
 		}
-		activity_store_result write_text_atomic(std::string_view name, std::string_view value) const override
+		activity_store_result write_text_atomic(std::string_view name, std::string_view value) const
 		{
 			text[std::string(name)] = std::string(value);
 			++write_count;
 			return {};
 		}
-		activity_store_read_result read_binary(std::string_view name, std::vector<uint8_t>& value) const override
+		activity_store_read_result read_binary(std::string_view name, std::vector<uint8_t>& value) const
 		{
 			const auto found = binary.find(std::string(name));
 			if (found == binary.end()) return {false, true, {}};
 			value = found->second;
 			return {};
 		}
-		activity_store_result write_binary_atomic(std::string_view name, std::span<const uint8_t> value) const override
+		activity_store_result write_binary_atomic(std::string_view name, std::span<const uint8_t> value) const
 		{
 			binary[std::string(name)] = {value.begin(), value.end()};
 			++write_count;
 			return {};
 		}
-		int64_t seconds_since_written(std::string_view) const override { return 0; }
+		int64_t seconds_since_written(std::string_view) const { return 0; }
 		int writes() const { return write_count; }
 	private:
 		mutable std::unordered_map<std::string, std::string> text;
@@ -111,10 +113,10 @@ namespace
 		mutable int write_count = 0;
 	};
 
-	class fake_input final : public input_monitor
+	class fake_input final
 	{
 	public:
-		input_sample sample() override
+		input_sample sample()
 		{
 			++samples;
 			return next;
@@ -122,70 +124,78 @@ namespace
 		input_sample next;
 		int samples = 0;
 	};
-	class fake_uptime final : public uptime_service
+	class fake_uptime final
 	{
 	public:
-		uint64_t milliseconds() override { return now; }
+		uint64_t milliseconds() { return now; }
 		uint64_t now = 0;
 	};
-	class fake_session final : public session_monitor
+	class fake_session final
 	{
 	public:
-		bool is_locked() const override { return locked; }
-		void set_locked(bool value) override { locked = value; }
+		void poll() {}
+		bool is_locked() const { return locked; }
+		void set_locked(bool value) { locked = value; }
 		bool locked = false;
 	};
-	class fake_settings final : public settings_store
+	class fake_settings final
 	{
 	public:
-		int load_delay(int, int, int fallback) const override { return fallback; }
-		bool save_delay(int value) const override
+		int load_delay(int, int, int fallback) const { return fallback; }
+		bool save_delay(int value) const
 		{
 			delay = value;
 			return true;
 		}
-		std::string diagnostics() const override { return {}; }
+		std::string diagnostics() const { return {}; }
 		mutable int delay = 50;
 	};
-	class fake_clipboard final : public clipboard_service
+	class fake_clipboard final
 	{
 	public:
-		std::string text() const override { return value; }
-		bool set_text(std::string_view text) override
+		std::string text() const { return value; }
+		bool set_text(std::string_view text)
 		{
 			value = text;
 			return true;
 		}
 		std::string value;
 	};
-	class fake_tray final : public tray_service
+	class fake_tray final
 	{
 	public:
 		bool install(std::function<void()> on_restore, std::function<void(core::pointi, bool)> on_context_menu,
-		             std::function<void()> on_end_session) override
+		             std::function<void()> on_end_session)
 		{
 			this->restore = std::move(on_restore);
 			this->context_menu = std::move(on_context_menu);
 			this->end_session = std::move(on_end_session);
 			return installs;
 		}
-		void uninstall() override {}
-		void update_urgency(int) override {}
-		void update_tooltip(std::string_view) override {}
-		void show_balloon(std::string_view, std::string_view, std::string_view) override {}
-		std::string diagnostics() const override { return {}; }
+		void uninstall() {}
+		void update_urgency(int) {}
+		void update_tooltip(std::string_view) {}
+		void show_balloon(std::string_view, std::string_view, std::string_view) {}
+		std::string diagnostics() const { return {}; }
 		bool installs = true;
 		std::function<void()> restore;
 		std::function<void(core::pointi, bool)> context_menu;
 		std::function<void()> end_session;
 	};
 
-	std::string rendered_text(const main_frame& frame)
+	static_assert(!std::is_polymorphic_v<desktop_activity_store>);
+	static_assert(!std::is_polymorphic_v<desktop_settings>);
+	static_assert(!std::is_polymorphic_v<desktop_session_state>);
+	static_assert(!std::is_polymorphic_v<desktop_clipboard>);
+	static_assert(!std::is_polymorphic_v<desktop_uptime>);
+	static_assert(!std::is_polymorphic_v<desktop_tray>);
+
+	template <class Frame> std::string rendered_text(Frame& frame)
 	{
 		ui::test::fake_measure_context measure;
-		frame.content()->layout(measure, {0, 0, 880, 460});
+		frame.layout(measure, {0, 0, 880, 460});
 		ui::test::fake_draw_context draw({0, 0, 880, 460});
-		frame.content()->render(draw, {});
+		frame.render(draw, {});
 		return draw.drawn_text();
 	}
 
@@ -200,15 +210,14 @@ namespace
 		fake_clipboard clipboard;
 		fake_tray tray;
 		main_frame frame(store, input, uptime, session, settings, clipboard, tray);
-		const auto content = frame.content();
 		ui::test::fake_measure_context measure;
 		// The shell lays the content out below its menu bar.
 		const core::recti content_bounds{0, 24, 880, 460};
-		content->layout(measure, content_bounds);
+		frame.layout(measure, content_bounds);
 		ui::test::fake_draw_context draw({0, 0, 880, 460});
-		content->render(draw, {});
-		check(draw.drawn_text().find("ergo-active") != std::string::npos &&
-		          draw.drawn_text().find("ACTIVE TODAY") != std::string::npos && !draw.fills.empty(),
+		frame.render(draw, {});
+		check(draw.drawn_text().contains("ergo-active") && draw.drawn_text().contains("ACTIVE TODAY") &&
+		          !draw.fills.empty(),
 		      "the content paint retains the dashboard title, cards and surfaces");
 		const auto drew = [&draw](const std::string_view text)
 		{
@@ -228,7 +237,7 @@ namespace
 			return core::recti{rect.left, rect.top, rect.right, rect.bottom}.offset(content_bounds.top_left());
 		};
 		std::vector<core::recti> placed;
-		content->visit_children([&](const ui::element_ptr& child) { placed.push_back(child->bounds); });
+		frame.visit_children([&](ui::element& child) { placed.push_back(child.bounds); });
 		check(placed.size() == 3 && placed[0] == content_bounds && placed[1] == in_content(expected.slider) &&
 		          placed[2] == in_content(expected.edit),
 		      "the canvas fills the content and dashboard_layout places the slider and editor inside it");
@@ -293,12 +302,9 @@ namespace
 		fake_settings settings;
 		fake_clipboard clipboard;
 		fake_tray tray;
-		std::weak_ptr<main_frame> weak;
 		{
-			auto frame = std::make_shared<main_frame>(store, input, uptime, session, settings, clipboard, tray);
-			weak = frame;
+			const main_frame frame(store, input, uptime, session, settings, clipboard, tray);
 		}
-		check(weak.expired(), "the dashboard releases when its owner releases it");
 		check(store.writes() >= 2 && settings.delay == 50,
 		      "dashboard teardown flushes through still-live fake services");
 	}
@@ -323,7 +329,7 @@ namespace
 		}
 		check(input.samples == ticks && frame.test_idle_ticks() == 0 && frame.test_break_count() == 0,
 		      "unknown activity is recorded neither as rest nor as a break");
-		check(rendered_text(frame).find("does not report keyboard and mouse activity") != std::string::npos,
+		check(rendered_text(frame).contains("does not report keyboard and mouse activity"),
 		      "the dashboard says that activity is unknown");
 	}
 
@@ -348,8 +354,7 @@ namespace
 			uptime.now = static_cast<uint64_t>(tick) * 10'000;
 			frame.on_timer();
 		}
-		check(rendered_text(frame).find("Take a break!") != std::string::npos,
-		      "an overdue break is shown in the dashboard");
+		check(rendered_text(frame).contains("Take a break!"), "an overdue break is shown in the dashboard");
 	}
 
 	void test_shared_controls_and_policy_state()
@@ -374,30 +379,30 @@ namespace
 		check(explicit_exit.test_take_skip_close_prompt(), "explicit Exit bypasses the user-close prompt");
 
 		ui::test::fake_control_host host;
-		auto input_manager = std::make_shared<ui::input_manager>(&host);
+		auto input_manager = std::make_unique<ui::input_manager>(host);
 		ui::edit_styles edit_styles;
 		edit_styles.number = true;
 		edit_styles.select_all_on_focus = true;
 		std::string edit_value;
 		auto edit = ui::text_input("50", [&](const std::string& value) { edit_value = value; }, edit_styles);
 		edit->layout(host.measure_context, {0, 0, 80, 24});
-		edit->found(input_manager, {}, true);
-		edit->on_focus(true, true);
-		edit->on_pointer_down({.loc = {8, 8}, .keys = {}});
-		edit->on_text("9");
-		check(edit_value.size() > 1 && edit_value.find('9') != std::string::npos,
+		edit->found(*input_manager, {}, true);
+		edit->send_event(ui::focus_event{true, true});
+		edit->send_event(ui::pointer_down_event{{.loc = {8, 8}, .keys = {}}});
+		edit->send_event(ui::text_event{"9"});
+		check(edit_value.size() > 1 && edit_value.contains('9'),
 		      "clicking the shared edit places the caret instead of replacing all text");
 		edit_value.clear();
-		edit->on_text("7x");
-		check(edit_value.find('x') == std::string::npos, "the shared numeric edit rejects non-digit text");
+		edit->send_event(ui::text_event{"7x"});
+		check(!edit_value.contains('x'), "the shared numeric edit rejects non-digit text");
 
 		std::vector<bool> slider_tracking;
 		auto slider = ui::slider(20, 20, 120, [&](int, bool tracking) { slider_tracking.push_back(tracking); });
 		slider->layout(host.measure_context, {0, 0, 180, 28});
-		slider->found(input_manager, {}, true);
-		slider->on_pointer_down({.loc = {20, 14}, .keys = {}});
-		slider->on_pointer_move({.loc = {160, 14}, .keys = {}, .captured = true});
-		slider->on_pointer_up({.loc = {160, 14}, .keys = {}});
+		slider->found(*input_manager, {}, true);
+		slider->send_event(ui::pointer_down_event{{.loc = {20, 14}, .keys = {}}});
+		slider->send_event(ui::pointer_move_event{{.loc = {160, 14}, .keys = {}, .captured = true}});
+		slider->send_event(ui::pointer_up_event{{.loc = {160, 14}, .keys = {}}});
 		check(slider_tracking.size() >= 2 && slider_tracking.front() && !slider_tracking.back(),
 		      "slider drag reports capture-time and release changes through ui::slider_control");
 	}

@@ -1,8 +1,9 @@
 // ui-frame.h - libdesktop-backed dashboard presentation and event policy.
 //
-// The dashboard gives ui::shell its menus and the content under them: its
+// The dashboard gives ui::shell its menus and is the content under them: its
 // charts and cards draw on a canvas through render::draw_context, with the
-// slider and numeric editor placed over it. The shell owns the window.
+// slider and numeric editor placed over it. The shell owns the window and,
+// in its tree, the dashboard.
 
 #pragma once
 
@@ -33,33 +34,19 @@
 #include <utility>
 #include <vector>
 
-// The content under the shell's menu bar. It asks for no size of its own, so it
-// fills what the menu bar leaves, and its owner places what it holds.
-class dashboard_content final : public ui::elements
+// The dashboard: the content under the shell's menu bar, which holds what it shows - the canvas its charts and cards
+// draw on, with the slider and the numeric editor placed over it - and the reminder policy behind them. It asks for
+// no size of its own, so it fills what the menu bar leaves, and places what it holds itself.
+template <class Services> class main_frame final : public ui::element
 {
 public:
-	explicit dashboard_content(std::function<void(render::measure_context&, core::recti)> place) :
-		_place(std::move(place))
-	{
-		padding = {0, 0};
-		margin = {0, 0};
-	}
+	using input_type = typename Services::input_type;
+	using uptime_type = typename Services::uptime_type;
+	using session_type = typename Services::session_type;
+	using settings_type = typename Services::settings_type;
+	using clipboard_type = typename Services::clipboard_type;
+	using tray_type = typename Services::tray_type;
 
-	core::sizei measure(render::measure_context&, const int) const override { return {}; }
-
-	void layout(render::measure_context& mc, const core::recti bounds_in) override
-	{
-		bounds = bounds_in;
-		if (_place) _place(mc, bounds_in);
-	}
-
-private:
-	std::function<void(render::measure_context&, core::recti)> _place;
-};
-
-class main_frame final
-{
-public:
 	static constexpr int MinDelay = 20;
 	static constexpr int MaxDelay = 120;
 	static constexpr uint32_t TimerId = 1;
@@ -67,13 +54,20 @@ public:
 	static constexpr int TimerGap = usage_data::TimerGap;
 	static constexpr int FlushIntervalTicks = 5 * TimerGap;
 
-	main_frame(activity_store& store, input_monitor& input, uptime_service& clock, session_monitor& session,
-	           settings_store& settings, clipboard_service& clipboard, tray_service& tray) :
+	template <activity_store_like Store>
+	main_frame(Store& store, input_type& input, uptime_type& clock, session_type& session, settings_type& settings,
+	           clipboard_type& clipboard, tray_type& tray) :
 		_usage(&store), _daily(&store), _input(input), _clock(clock), _session(session), _settings(settings),
 		_clipboard(clipboard), _tray(tray),
 		_delay_control(MinDelay, MaxDelay, settings.load_delay(MinDelay, MaxDelay, 50))
 	{
-		_edit = make_delay_edit();
+		padding = {0, 0};
+		margin = {0, 0};
+		_canvas = std::make_unique<ui::canvas_element>([this](render::draw_context& dc, const core::recti area)
+		{
+			ui::offset_draw_context local(dc, area.top_left());
+			paint_dashboard(local, area.extent());
+		});
 		_slider = ui::slider(_delay_control.value(), MinDelay, MaxDelay, [this](const int value, const bool tracking)
 		{
 			_delay_control.set_value(value);
@@ -81,27 +75,16 @@ public:
 			_editor_selected = false;
 			sync_editor_from_delay();
 			if (!tracking) _slider_dragging = false;
-			if (_window) _window->invalidate();
+			window().invalidate();
 		});
+		_edit = make_delay_edit();
 		install_menu();
-
-		_canvas = std::make_shared<ui::canvas_element>([this](render::draw_context& dc, const core::recti area)
-		{
-			ui::offset_draw_context local(dc, area.top_left());
-			paint_dashboard(local, area.extent());
-		});
-		_content = std::make_shared<dashboard_content>([this](render::measure_context& mc, const core::recti bounds)
-		{ layout_content(mc, bounds); });
-		// The canvas is first so the controls draw over its presentation.
-		_content->add(_canvas);
-		_content->add(_slider);
-		_content->add(_edit);
 
 		if (!_usage.last_storage_error().empty()) report_persistence_error("usage", _usage.last_storage_error());
 		if (!_daily.last_storage_error().empty()) report_persistence_error("history", _daily.last_storage_error());
 	}
 
-	~main_frame()
+	~main_frame() override
 	{
 		if (!_shutdown_flushed) flush();
 		_tray.uninstall();
@@ -110,18 +93,51 @@ public:
 	main_frame(const main_frame&) = delete;
 	main_frame& operator=(const main_frame&) = delete;
 
-	// The shell's menu bar and the content under it.
+	// The shell's menu bar.
 	const std::vector<ui::command_ptr>& menus() const { return _menus; }
-	ui::element_ptr content() const { return _content; }
 
-	void attach(const ui::window_frame_ptr& window)
+	// As an element: the canvas first, so the controls draw over its presentation.
+	core::sizei measure(render::measure_context&, const int) const override { return {}; }
+	void layout(render::measure_context& mc, const core::recti bounds_in) override
 	{
-		_window = window;
+		bounds = bounds_in;
+		layout_content(mc, bounds_in);
+	}
+	void visit_children(core::function_ref<void(ui::element&)> visit) const override
+	{
+		visit(*_canvas);
+		visit(*_slider);
+		visit(*_edit);
+	}
+	void dispatch_event(const ui::element_event& event) override
+	{
+		visit_children([&event](ui::element& part) { part.dispatch_event(event); });
+	}
+	void hover(ui::interaction_context& ic) override
+	{
+		visit_children([&ic](ui::element& part) { part.hover(ic); });
+	}
+	void tooltip(ui::hover_bubble& hover, const core::pointi loc, const core::pointi element_offset) const override
+	{
+		visit_children([&](const ui::element& part)
+		{
+			if (part.is_visible() && part.bounds.offset(element_offset).contains(loc))
+				part.tooltip(hover, loc, element_offset);
+		});
+	}
+
+	// The window it is shown in, which its reminders and commands show, hide and close; known by its id, so the
+	// dashboard never reaches a window that has gone.
+	void attach(ui::window_frame& shown_in)
+	{
+		_window = shown_in.id();
 		_last_timer_ms = _clock.milliseconds();
 		if (_usage.take_break_while_closed()) _daily.record_break();
-		_tray_installed = _tray.install([this] { restore(); },
-		                                [this](const core::pointi point, const bool keyboard_anchor)
-		{ show_tray_menu(point, keyboard_anchor); }, [this] { flush(); });
+		// The tray outlives the dashboard, which it calls back only while the dashboard is there.
+		_tray_installed = _tray.install(_scope.guard([this] { restore(); }),
+		                                _scope.guard([this](const core::pointi point, const bool keyboard_anchor)
+		{ show_tray_menu(point, keyboard_anchor); }),
+		                                _scope.guard([this] { flush(); }));
 		if (!_tray_installed) core::log("ergo-active", "tray service unavailable: " + _tray.diagnostics());
 		// Nothing would bring back a window hidden with no tray icon to restore it from.
 		_hide_command->visible = _tray_installed;
@@ -130,26 +146,21 @@ public:
 	// Without one the dashboard closes rather than hides, and reminds in its window and title.
 	bool tray_available() const { return _tray_installed; }
 
-	void hide()
-	{
-		if (_window) _window->show(false);
-	}
+	void hide() { window().show(false); }
 
 	void restore()
 	{
-		if (_window)
-		{
-			_window->show(true);
-			_window->focus();
-			_window->invalidate();
-		}
+		auto& w = window();
+		w.show(true);
+		w.focus();
+		w.invalidate();
 	}
 
 	void request_close(const bool skip_prompt = false)
 	{
 		// Menu and tray exits are explicit commands; only a user-initiated window close asks.
 		if (skip_prompt) _skip_close_prompt = true;
-		if (_window) _window->close();
+		window().close();
 	}
 
 	void mark_session_ending()
@@ -166,21 +177,24 @@ public:
 		return result;
 	}
 
-	bool editor_focused() const { return _edit && _edit->is_focused(); }
-	void focus_changed(bool has_focus, const ui::control_ptr& child);
+	bool editor_focused() const { return _edit->is_focused(); }
+	void focus_changed(bool has_focus, ui::control* child);
 
 	// What an agent session's ui_state says the dashboard shows; today's figures move with every sample, so they are
 	// its status. And the slider and the box beside it, named by what they set.
 	std::string agent_view(core::json::writer& json) const;
-	bool agent_describe(const ui::element_ptr& e, ui::agent_element& description) const;
+	std::string agent_summary(core::json::writer& json, int bucket_minutes) const;
+	std::string agent_history(core::json::writer& json, int max_days) const;
+	int set_break_interval(int minutes);
+	bool agent_describe(const ui::element& e, ui::agent_element& description) const;
 
 	void on_timer();
 	void flush();
 
 #if defined(ERGO_ACTIVE_TESTS)
-	[[nodiscard]] std::string test_editor_text() const { return _edit ? _edit->text() : std::string{}; }
+	[[nodiscard]] std::string test_editor_text() const { return _edit->text(); }
 	[[nodiscard]] int test_delay_value() const { return _delay_control.value(); }
-	[[nodiscard]] int test_slider_value() const { return _slider ? _slider->value() : 0; }
+	[[nodiscard]] int test_slider_value() const { return _slider->value(); }
 	[[nodiscard]] bool test_editor_has_selection() const { return _editor_selected; }
 	[[nodiscard]] bool test_slider_dragging() const { return _slider_dragging; }
 	void test_editor_changed(std::string_view value) { editor_changed(value); }
@@ -221,15 +235,14 @@ private:
 
 	usage_data _usage;
 	daily_stats _daily;
-	input_monitor& _input;
-	uptime_service& _clock;
-	session_monitor& _session;
-	settings_store& _settings;
-	clipboard_service& _clipboard;
-	tray_service& _tray;
-	ui::window_frame_ptr _window;
-	std::shared_ptr<dashboard_content> _content;
-	std::shared_ptr<ui::canvas_element> _canvas;
+	input_type& _input;
+	uptime_type& _clock;
+	session_type& _session;
+	settings_type& _settings;
+	clipboard_type& _clipboard;
+	tray_type& _tray;
+	ui::frame_id _window = 0;
+	std::unique_ptr<ui::canvas_element> _canvas;
 	ui::slider_control_ptr _slider;
 	ui::edit_ptr _edit;
 	std::vector<ui::command_ptr> _menus;
@@ -253,6 +266,16 @@ private:
 	// carries the tray tooltip's status there.
 	std::string _notice;
 	std::string _title;
+	// What the menus and the tray, which outlast the dashboard, call back through: last, so it goes first.
+	platform::ui_scope _scope;
+
+	// The window attach named while it stands; before then, and once it has gone, ui::no_frame(), whose answers
+	// change nothing.
+	ui::window_frame& window() const
+	{
+		auto* const found = ui::find_frame(_window);
+		return found ? static_cast<ui::window_frame&>(*found) : ui::no_frame();
+	}
 
 	static int scale(double dpi, double value) { return dashboard_layout::scale(dpi, value); }
 	static core::recti to_platform_rect(const dashboard_rect& rect)
@@ -318,25 +341,20 @@ private:
 		// The slider follows what is typed, so the two never disagree.
 		if (_slider) _slider->value(_delay_control.value());
 		_editor_selected = false;
-		if (_window) _window->invalidate();
+		window().invalidate();
 	}
 
 	void install_menu()
 	{
+		// The menus are the shell's, which keeps them after the dashboard has gone.
 		auto hide_command = std::make_shared<ui::command>();
 		hide_command->id = "file_hide_to_tray";
 		hide_command->text = "Hide to tray";
-		hide_command->invoke = [this]
-		{
-			hide();
-		};
+		hide_command->invoke = _scope.guard([this] { hide(); });
 		auto exit_command = std::make_shared<ui::command>();
 		exit_command->id = "file_exit";
 		exit_command->text = "Exit";
-		exit_command->invoke = [this]
-		{
-			request_close(true);
-		};
+		exit_command->invoke = _scope.guard([this] { request_close(true); });
 		auto file = std::make_shared<ui::command>();
 		file->text = "&File";
 		file->menu = [hide_command, exit_command]
@@ -349,7 +367,6 @@ private:
 
 	void show_tray_menu(core::pointi screen_position, bool)
 	{
-		if (!_window) return;
 		auto restore_command = std::make_shared<ui::command>();
 		restore_command->text = "Restore";
 		restore_command->invoke = [this]
@@ -362,7 +379,7 @@ private:
 		{
 			request_close(true);
 		};
-		_window->track_menu({screen_position.x, screen_position.y, screen_position.x + 1, screen_position.y + 1},
+		window().track_menu({screen_position.x, screen_position.y, screen_position.x + 1, screen_position.y + 1},
 		                    {restore_command, exit_command});
 	}
 
@@ -371,9 +388,9 @@ private:
 		if (_edit) _edit->text(_delay_control.text());
 	}
 
-	void report_persistence_error(std::string_view kind, std::string_view diagnostic)
+	void report_persistence_error(std::string_view what, std::string_view diagnostic)
 	{
-		const std::string message = std::format("ergo-active {} persistence failed: {}", kind, diagnostic);
+		const std::string message = std::format("ergo-active {} persistence failed: {}", what, diagnostic);
 		if (message != _reported_persistence_error)
 		{
 			_reported_persistence_error = message;
@@ -413,7 +430,7 @@ private:
 	void set_notice(std::string text)
 	{
 		_notice = std::move(text);
-		if (_window) _window->invalidate();
+		window().invalidate();
 	}
 
 	// Opaque, or with each pixel's own straight alpha where `alpha` is set, so what is clear shows what is under it.
@@ -435,7 +452,7 @@ private:
 		return surface;
 	}
 
-	void layout_content(render::measure_context& mc, core::recti bounds);
+	void layout_content(render::measure_context& mc, core::recti area);
 	void paint_dashboard(render::draw_context& draw, core::sizei extent);
 	void draw_heading(render::draw_context& draw, const dashboard_rect& panel, std::string_view text);
 	void draw_swatch(render::draw_context& draw, core::recti square, core::color32 color, bool hollow) const;
@@ -449,18 +466,25 @@ private:
 	}
 };
 
-inline void main_frame::layout_content(render::measure_context& mc, const core::recti bounds)
+template <activity_store_like Store, input_monitor_like Input, uptime_service_like Uptime, session_monitor_like Session,
+          settings_store_like Settings, clipboard_service_like Clipboard, tray_service_like Tray>
+main_frame(Store&, Input&, Uptime&, Session&, Settings&, Clipboard&, Tray&)
+	-> main_frame<dashboard_services<Input, Uptime, Session, Settings, Clipboard, Tray>>;
+
+template <class Services>
+inline void main_frame<Services>::layout_content(render::measure_context& mc, const core::recti area)
 {
 	_dpi = mc.scale_factor > 0.0 ? mc.scale_factor : 1.0;
-	_layout = dashboard_layout::measure(bounds.width(), bounds.height(), _dpi);
-	_canvas->layout(mc, bounds);
-	_slider->layout(mc, to_platform_rect(_layout.slider).offset(bounds.top_left()));
-	_edit->layout(mc, to_platform_rect(_layout.edit).offset(bounds.top_left()));
+	_layout = dashboard_layout::measure(area.width(), area.height(), _dpi);
+	_canvas->layout(mc, area);
+	_slider->layout(mc, to_platform_rect(_layout.slider).offset(area.top_left()));
+	_edit->layout(mc, to_platform_rect(_layout.edit).offset(area.top_left()));
 }
 
-inline void main_frame::focus_changed(const bool has_focus, const ui::control_ptr& child)
+template <class Services>
+inline void main_frame<Services>::focus_changed(const bool has_focus, ui::control* const child)
 {
-	if (child.get() == _edit.get())
+	if (child == _edit.get())
 	{
 		if (has_focus) _editor_selected = true;
 		else
@@ -470,10 +494,10 @@ inline void main_frame::focus_changed(const bool has_focus, const ui::control_pt
 			_editor_selected = false;
 		}
 	}
-	if (_window) _window->invalidate();
+	window().invalidate();
 }
 
-inline std::string main_frame::agent_view(core::json::writer& json) const
+template <class Services> inline std::string main_frame<Services>::agent_view(core::json::writer& json) const
 {
 	const auto& today = _daily.today();
 	const int interval = _delay_control.value();
@@ -499,21 +523,149 @@ inline std::string main_frame::agent_view(core::json::writer& json) const
 	return text;
 }
 
-inline bool main_frame::agent_describe(const ui::element_ptr& e, ui::agent_element& description) const
+template <class Services>
+inline std::string main_frame<Services>::agent_summary(core::json::writer& json, const int bucket_minutes) const
 {
-	if (!e || (e != _slider && e != _edit)) return false;
+	const auto& today = _daily.today();
+	const int interval = _delay_control.value();
+	const int since_break = _usage.get_last_break_minutes();
+	const int next_break = _usage.get_minutes_until_warning(interval);
+	const int urgency = _usage.get_urgency_level(interval);
+	const char* urgency_name = urgency == 2 ? "overdue" : urgency == 1 ? "approaching" : "ok";
+
+	std::string date_str;
+	for (const wchar_t c : today.date)
+	{
+		if (c == L'\0') break;
+		date_str += static_cast<char>(c);
+	}
+
+	const int bucket = std::clamp(bucket_minutes, 5, 60);
+	const int ticks_per_bucket = bucket * TicksPerMinute;
+	const int total_ticks = usage_data::MaxMinutes * TicksPerMinute;
+	const auto* const uses = _usage.get_uses();
+	const auto* const breaks = _usage.get_break_markers();
+
+	json.text("date", date_str)
+		.integer("score", today.score)
+		.integer("active_minutes", today.active_minutes)
+		.integer("minutes_since_break", since_break)
+		.integer("next_break_minutes", next_break)
+		.text("urgency", urgency_name)
+		.integer("break_interval_minutes", interval)
+		.integer("breaks", today.break_count)
+		.integer("longest_stretch_minutes", today.longest_stretch)
+		.integer("micro_pauses", today.micro_pauses)
+		.number("keyboard_minutes", std::round(today.keyboard_ticks * 10.0 / TicksPerMinute) / 10.0)
+		.number("mouse_minutes", std::round(today.mouse_ticks * 10.0 / TicksPerMinute) / 10.0)
+		.number("idle_minutes", std::round(today.idle_ticks * 10.0 / TicksPerMinute) / 10.0)
+		.number("locked_minutes", std::round(today.locked_ticks * 10.0 / TicksPerMinute) / 10.0)
+		.boolean("activity_known", _activity_known)
+		.integer("bucket_minutes", bucket)
+		.key("timeline")
+		.array();
+
+	// Emit oldest-to-newest buckets covering the 4-hour rolling window.
+	for (int end_tick = total_ticks; end_tick > 0; end_tick -= ticks_per_bucket)
+	{
+		const int start_tick = std::max(0, end_tick - ticks_per_bucket);
+		int kbd = 0, mouse = 0, brk = 0;
+		for (int t = start_tick; t < end_tick; ++t)
+		{
+			if (uses[t].keyboard > 0) ++kbd;
+			if (uses[t].mouse > 0) ++mouse;
+			if (breaks[t] != 0) ++brk;
+		}
+		json.object()
+			.integer("minutes_ago", end_tick / TicksPerMinute)
+			.integer("keyboard_ticks", kbd)
+			.integer("mouse_ticks", mouse)
+			.integer("break_ticks", brk)
+			.end_object();
+	}
+	json.end_array();
+
+	return std::format(
+		"{}: score {}, active {}m, next break in {}m ({}), {} breaks, max stretch {}m, {} micro-pauses, interval {}m.",
+		date_str, today.score, today.active_minutes, next_break, urgency_name, today.break_count, today.longest_stretch,
+		today.micro_pauses, interval);
+}
+
+template <class Services>
+inline std::string main_frame<Services>::agent_history(core::json::writer& json, const int max_days) const
+{
+	const auto& all = _daily.history();
+	const size_t count = std::min(all.size(), static_cast<size_t>(std::clamp(max_days, 1, daily_stats::MaxHistory)));
+	const size_t first = all.size() - count;
+
+	int sum_score = 0;
+	int sum_active = 0;
+	int sum_breaks = 0;
+	json.integer("days", static_cast<int64_t>(count)).key("records").array();
+	std::string text = std::format("{} day{} of activity history:", count, count == 1 ? "" : "s");
+	for (size_t i = first; i < all.size(); ++i)
+	{
+		const auto& r = all[i];
+		std::string date_str;
+		for (const wchar_t c : r.date)
+		{
+			if (c == L'\0') break;
+			date_str += static_cast<char>(c);
+		}
+		sum_score += r.score;
+		sum_active += r.active_minutes;
+		sum_breaks += r.break_count;
+		json.object()
+			.text("date", date_str)
+			.integer("score", r.score)
+			.integer("active_minutes", r.active_minutes)
+			.integer("breaks", r.break_count)
+			.integer("longest_stretch_minutes", r.longest_stretch)
+			.integer("micro_pauses", r.micro_pauses)
+			.number("keyboard_minutes", std::round(r.keyboard_ticks * 10.0 / TicksPerMinute) / 10.0)
+			.number("mouse_minutes", std::round(r.mouse_ticks * 10.0 / TicksPerMinute) / 10.0)
+			.number("idle_minutes", std::round(r.idle_ticks * 10.0 / TicksPerMinute) / 10.0)
+			.number("locked_minutes", std::round(r.locked_ticks * 10.0 / TicksPerMinute) / 10.0)
+			.end_object();
+		text += std::format("\n  {}: score {}, active {}m, {} breaks, max stretch {}m", date_str, r.score,
+		                    r.active_minutes, r.break_count, r.longest_stretch);
+	}
+	json.end_array();
+	const double avg_score = count > 0 ? static_cast<double>(sum_score) / static_cast<double>(count) : 0.0;
+	const double avg_active = count > 0 ? static_cast<double>(sum_active) / static_cast<double>(count) : 0.0;
+	json.number("average_score", std::round(avg_score * 10.0) / 10.0)
+		.number("average_active_minutes", std::round(avg_active * 10.0) / 10.0)
+		.integer("total_breaks", sum_breaks);
+	return text;
+}
+
+template <class Services> inline int main_frame<Services>::set_break_interval(const int minutes)
+{
+	const int clamped = std::clamp(minutes, MinDelay, MaxDelay);
+	_delay_control.set_value(clamped);
+	if (_slider) _slider->value(clamped);
+	sync_editor_from_delay();
+	_editor_selected = false;
+	window().invalidate();
+	return _delay_control.value();
+}
+
+template <class Services>
+inline bool main_frame<Services>::agent_describe(const ui::element& e, ui::agent_element& description) const
+{
+	if (&e != _slider.get() && &e != _edit.get()) return false;
 	description.label = "Break interval";
 	return true;
 }
 
-inline void main_frame::flush()
+template <class Services> inline void main_frame<Services>::flush()
 {
 	if (!_usage.flush()) report_persistence_error("usage", _usage.last_storage_error());
 	if (!_daily.flush()) report_persistence_error("history", _daily.last_storage_error());
 	if (!_settings.save_delay(_delay_control.value())) report_persistence_error("settings", _settings.diagnostics());
 }
 
-inline void main_frame::on_timer()
+template <class Services> inline void main_frame<Services>::on_timer()
 {
 	const uint64_t now = _clock.milliseconds();
 	const uint64_t elapsed = now >= _last_timer_ms ? now - _last_timer_ms : 0;
@@ -567,39 +719,41 @@ inline void main_frame::on_timer()
 	                                     : std::format("ergo-active - Next break in {}m | Score: {}", -overdue,
 	                                                   _daily.today().score);
 	_tray.update_tooltip(status);
-	if (!_tray_installed && _window && status != _title)
+	auto& shown_in = window();
+	if (!_tray_installed && _window != 0 && status != _title)
 	{
 		_title = status;
-		_window->title(_title);
+		shown_in.title(_title);
 	}
 	if (++_ticks_since_flush >= FlushIntervalTicks)
 	{
 		_ticks_since_flush = 0;
 		flush();
 	}
-	if (_window && _window->is_visible()) _window->invalidate();
+	if (shown_in.is_visible()) shown_in.invalidate();
 }
 
-inline void main_frame::paint_dashboard(render::draw_context& draw, const core::sizei extent)
+template <class Services>
+inline void main_frame<Services>::paint_dashboard(render::draw_context& draw, const core::sizei extent)
 {
-	const core::recti bounds(extent);
 	draw.clear(core::color(BackgroundColor));
-	const int margin = static_cast<int>(_layout.margin);
-	const int content_width = std::max(0, bounds.width() - margin * 2);
+	// The space the layout leaves at either side of the window.
+	const int edge = static_cast<int>(_layout.margin);
+	const int content_width = std::max(0, extent.cx - edge * 2);
 	const int title_height = scale(_dpi, 48.0);
-	const int title_bottom = margin + title_height;
+	const int title_bottom = edge + title_height;
 	const auto title_font = font(TitleTextSize, SemiBold);
 	const auto score_font = font(ScoreTextSize, SemiBold);
 	const auto value_font = font(ValueTextSize, SemiBold);
 	const auto label_font = font(LabelTextSize);
 	const auto caption_font = font(CaptionTextSize);
 
-	draw_text_box(draw, "ergo-active", title_font, {margin, 0, margin + content_width, title_bottom}, AccentColor,
-	              false, false, true);
+	draw_text_box(draw, "ergo-active", title_font, {edge, 0, edge + content_width, title_bottom}, AccentColor, false,
+	              false, true);
 	const auto& today = _daily.today();
 	const core::color32 score_color = today.score < 50 ? RedColor : today.score < 75 ? YellowColor : GreenColor;
 	const auto score = std::format("Score: {}", today.score);
-	draw_text_box(draw, score, score_font, {margin, 0, margin + content_width, title_bottom}, score_color, false, true,
+	draw_text_box(draw, score, score_font, {edge, 0, edge + content_width, title_bottom}, score_color, false, true,
 	              true);
 
 	// Between the title and the score, what a tray would have shown: the last reminder, or that there is no
@@ -612,7 +766,7 @@ inline void main_frame::paint_dashboard(render::draw_context& draw, const core::
 		                                            unbounded);
 		const auto score_extent = draw.measure_text(score, score_font, render::text_style::single_line, unbounded);
 		const int gap = scale(_dpi, 16.0);
-		const dashboard_rect area{margin + title_extent.cx + gap, 0, margin + content_width - score_extent.cx - gap,
+		const dashboard_rect area{edge + title_extent.cx + gap, 0, edge + content_width - score_extent.cx - gap,
 		                          title_bottom};
 		if (area.width() > 0)
 		{
@@ -640,8 +794,8 @@ inline void main_frame::paint_dashboard(render::draw_context& draw, const core::
 	constexpr std::array<std::string_view, 4> card_labels = {"ACTIVE TODAY", "NEXT BREAK", "BREAKS", "MAX STRETCH"};
 	for (int i = 0; i < 4; ++i)
 	{
-		const dashboard_rect card = {margin + i * (card_width + card_gap), cards_y,
-		                             margin + i * (card_width + card_gap) + card_width, cards_y + card_height};
+		const dashboard_rect card = {edge + i * (card_width + card_gap), cards_y,
+		                             edge + i * (card_width + card_gap) + card_width, cards_y + card_height};
 		const int inset = scale(_dpi, 8.0);
 		const int label_bottom = card.top + scale(_dpi, 24.0);
 		fill_rounded(draw, card, SurfaceColor, scale(_dpi, 6.0));
@@ -658,8 +812,8 @@ inline void main_frame::paint_dashboard(render::draw_context& draw, const core::
 	const int pie_width = std::max(scale(_dpi, 180.0), content_width * 28 / 100);
 	const int gap = scale(_dpi, 8.0);
 	const int graph_width = std::max(0, content_width - pie_width - gap);
-	const dashboard_rect pie_panel{margin, content_top, margin + pie_width, content_bottom};
-	const dashboard_rect graph_panel{margin + pie_width + gap, content_top, margin + pie_width + gap + graph_width,
+	const dashboard_rect pie_panel{edge, content_top, edge + pie_width, content_bottom};
+	const dashboard_rect graph_panel{edge + pie_width + gap, content_top, edge + pie_width + gap + graph_width,
 	                                 content_bottom};
 	fill_rounded(draw, pie_panel, SurfaceColor, scale(_dpi, 6.0));
 	fill_rounded(draw, graph_panel, SurfaceColor, scale(_dpi, 6.0));
@@ -669,20 +823,22 @@ inline void main_frame::paint_dashboard(render::draw_context& draw, const core::
 	const dashboard_rect slider = _layout.slider;
 	const dashboard_rect edit = _layout.edit;
 	draw_text_box(draw, "Break interval (min):", label_font,
-	              {margin, slider.top, static_cast<int>(_layout.label_width) + margin, slider.bottom}, DimTextColor,
-	              false, false, true);
+	              {edge, slider.top, static_cast<int>(_layout.label_width) + edge, slider.bottom}, DimTextColor, false,
+	              false, true);
 	const auto micro = std::format("{} micro-pause{}", today.micro_pauses, today.micro_pauses == 1 ? "" : "s");
 	draw_text_box(draw, micro, label_font,
 	              {edit.right + scale(_dpi, 12.0), slider.top, edit.right + scale(_dpi, 150.0), slider.bottom},
 	              DimTextColor, false, false, true);
 	draw_text_box(draw, "ergo-active - break reminder", caption_font,
-	              {margin, static_cast<int>(_layout.bar_y), margin + content_width,
+	              {edge, static_cast<int>(_layout.bar_y), edge + content_width,
 	               static_cast<int>(_layout.bar_y + _layout.bar_height)},
 	              blend(DimTextColor, BackgroundColor, 0.3f), false, true, true);
 }
 
 // A panel's heading, at its top left.
-inline void main_frame::draw_heading(render::draw_context& draw, const dashboard_rect& panel, std::string_view text)
+template <class Services>
+inline void main_frame<Services>::draw_heading(render::draw_context& draw, const dashboard_rect& panel,
+                                               std::string_view text)
 {
 	const int pad = scale(_dpi, 8.0);
 	draw_text_box(draw, text, font(CaptionTextSize, SemiBold),
@@ -691,8 +847,9 @@ inline void main_frame::draw_heading(render::draw_context& draw, const dashboard
 }
 
 // A legend's coloured square: hollow for what is not there.
-inline void main_frame::draw_swatch(render::draw_context& draw, const core::recti square, const core::color32 color,
-                                    const bool hollow) const
+template <class Services>
+inline void main_frame<Services>::draw_swatch(render::draw_context& draw, const core::recti square,
+                                              const core::color32 color, const bool hollow) const
 {
 	if (!hollow)
 	{
@@ -707,7 +864,8 @@ inline void main_frame::draw_swatch(render::draw_context& draw, const core::rect
 	draw.draw_rect({square.right - line, square.top, square.right, square.bottom}, edge);
 }
 
-inline void main_frame::draw_graph(render::draw_context& draw, const dashboard_rect& panel)
+template <class Services>
+inline void main_frame<Services>::draw_graph(render::draw_context& draw, const dashboard_rect& panel)
 {
 	const int pad = scale(_dpi, 8.0);
 	const int heading = scale(_dpi, 18.0);
@@ -837,7 +995,8 @@ inline void main_frame::draw_graph(render::draw_context& draw, const dashboard_r
 	}
 }
 
-inline void main_frame::draw_pie(render::draw_context& draw, const dashboard_rect& panel)
+template <class Services>
+inline void main_frame<Services>::draw_pie(render::draw_context& draw, const dashboard_rect& panel)
 {
 	const int pad = scale(_dpi, 8.0);
 	const int heading = scale(_dpi, 18.0);
@@ -880,8 +1039,9 @@ inline void main_frame::draw_pie(render::draw_context& draw, const dashboard_rec
 	}
 }
 
-inline void main_frame::draw_pie_bitmap(render::draw_context& draw, const dashboard_rect& rect, const float* segments,
-                                        const core::color32* colors, const int count)
+template <class Services>
+inline void main_frame<Services>::draw_pie_bitmap(render::draw_context& draw, const dashboard_rect& rect,
+                                                  const float* segments, const core::color32* colors, const int count)
 {
 	const int width = rect.width();
 	const int height = rect.height();

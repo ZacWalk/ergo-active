@@ -20,12 +20,12 @@
 class x11_activity;
 std::shared_ptr<x11_activity> open_x11_activity();
 
-class linux_input_monitor final : public input_monitor
+class linux_input_monitor final
 {
 public:
 	explicit linux_input_monitor(std::shared_ptr<x11_activity> x11);
 
-	input_sample sample() override;
+	input_sample sample();
 
 private:
 	std::shared_ptr<x11_activity> _x11;
