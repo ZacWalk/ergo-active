@@ -14,7 +14,9 @@ Commands:
   test          Build and run CTest for Debug and Release
   test-debug    Build and run CTest for Debug
   test-release  Build and run CTest for Release
-  run           Build Release and launch the app
+  asan          Build Debug with AddressSanitizer and run CTest
+  run           Build Release and launch on CPU by default (-gpu or -cpu to choose)
+  vs            Open this folder in Visual Studio
   clean         Remove Windows build directories
   fmt           Run clang-format on repo sources
   env           Import the MSVC compiler environment into this shell
@@ -60,8 +62,22 @@ if ($cmd -eq 'env') {
     return
 }
 
+# Visual Studio's LLVM clang-format first, so every checkout in the workspace formats alike; PATH's is the fallback.
+function Find-ClangFormat {
+    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path -LiteralPath $vswhere) {
+        $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'ARM64' } else { 'x64' }
+        $found = @(& $vswhere -latest -products * -find "VC\Tools\Llvm\$arch\bin\clang-format.exe") | Select-Object -First 1
+        if ($found) { return $found }
+    }
+    $cf = Get-Command clang-format -ErrorAction SilentlyContinue
+    if ($cf) { return $cf.Source }
+    throw "clang-format not found: install Visual Studio's C++ Clang tools, or put clang-format on PATH."
+}
+
 function Invoke-Checked([string]$Exe, [string[]]$Arguments) {
-    & $Exe @Arguments
+    if ($Arguments -like '-tool:*') { & $Exe @Arguments | Write-Output }
+    else { & $Exe @Arguments }
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
@@ -79,21 +95,30 @@ function Test-Config([string]$BuildPreset, [string]$TestPreset, [string[]]$Extra
 Push-Location $PSScriptRoot
 try {
     switch ($cmd) {
+        'vs'           {
+            if ($rest.Count -gt 0) { throw 'vs does not accept arguments.' }
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            if (-not (Test-Path -LiteralPath $vswhere)) { throw 'Visual Studio installer (vswhere.exe) not found.' }
+            $devenv = & $vswhere -latest -find 'Common7\IDE\devenv.exe'
+            if ($LASTEXITCODE -ne 0) { throw "vswhere failed with exit code $LASTEXITCODE." }
+            if (-not $devenv) { throw 'Visual Studio IDE not found. Build Tools alone cannot open a folder.' }
+            Start-Process -FilePath $devenv -ArgumentList ('"{0}"' -f $PSScriptRoot) -WorkingDirectory $PSScriptRoot
+        }
         'build'        { Build-Config 'debug' $rest; Build-Config 'release' $rest }
         'debug'        { Build-Config 'debug' $rest }
         'release'      { Build-Config 'release' $rest }
         'test'         { Test-Config 'debug' 'debug' $rest; Test-Config 'release' 'release' $rest }
         'test-debug'   { Test-Config 'debug' 'debug' $rest }
         'test-release' { Test-Config 'release' 'release' $rest }
+        'asan'         { Test-Config 'asan' 'asan' $rest }
         'run'          { Build-Config 'release' @(); Invoke-Checked (Join-Path $PSScriptRoot 'exe\ergo-active-64.exe') $rest }
-        'clean'        { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue build\debug, build\release }
+        'clean'        { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue build\debug, build\release, build\asan }
         'fmt'          {
-            $cf = Get-Command clang-format -ErrorAction SilentlyContinue
-            if (-not $cf) { throw 'clang-format not found on PATH.' }
-            $files = Get-ChildItem src -Recurse -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.Extension -in @('.h', '.hpp', '.c', '.cpp', '.mm') } |
+            $cf = Find-ClangFormat
+            $files = Get-ChildItem src, tests -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Extension -in @('.h', '.c') } |
                 Select-Object -ExpandProperty FullName
-            if ($files) { Invoke-Checked $cf.Source (@('-i') + $files) }
+            if ($files) { Invoke-Checked $cf (@('-i') + $files) }
         }
         default {
             [Console]::Error.WriteLine("Unknown command: $cmd`n")

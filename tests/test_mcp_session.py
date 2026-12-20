@@ -42,6 +42,16 @@ def main():
                 expected = {"activity_summary", "activity_history", "break_interval_set"}
                 check(expected.issubset(tools), f"ergo-active tools offered ({sorted(expected & tools)})")
 
+                snapshot = session.call("snapshot", {"view": "dashboard"}, check=True)["structuredContent"]
+                nodes = snapshot["nodes"]
+                exit_buttons = [node for node in nodes if node["role"] == "button" and node["name"] == "Exit"]
+                check(len(exit_buttons) == 1, "the dashboard exposes one Exit button")
+                check(not any(node["role"] == "menu_bar" or node["name"] == "Hide to tray" for node in nodes),
+                      "the dashboard has no app menu or tray button without a tray")
+                if exit_buttons:
+                    exit_press = session.call("press", {"view": "dashboard", "id": exit_buttons[0]["id"]})
+                    check(exit_press.get("isError") is True, "the agent cannot press the Exit button")
+
                 summary = session.call("activity_summary", {"bucket_minutes": 30}, check=True)["structuredContent"]
                 check(len(summary.get("timeline", [])) == 8 and "score" in summary and "urgency" in summary,
                       f"activity_summary returns today's stats and 8x30m timeline ({len(summary.get('timeline', []))} buckets)")

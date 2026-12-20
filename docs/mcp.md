@@ -6,12 +6,13 @@ ergonomic score, active time, break countdown, 4-hour activity timeline and
 30-day history, adjust the break interval for testing/previewing, and capture
 dashboard screenshots. The shared protocol, switches, generic window tools,
 `-tool:` mode and Python client belong to
-[libdesktop's docs/mcp.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/mcp.md).
+[libdesktop's docs/mcp.md](../../libdesktop/docs/mcp.md).
 
 ## Configuration
 
-Register `ergo-active-64.exe` (or `./build/linux-release/ergo-active-64` on
-Linux/macOS) as a stdio MCP server. An agent session takes **no** instance lock,
+Register `exe\ergo-active-64.exe` (`build/linux-release/ergo-active-64` on Linux,
+`build/macos-release/ergo-active-64.app/Contents/MacOS/ergo-active-64` on macOS)
+as a stdio MCP server. An agent session takes **no** instance lock,
 shows **no** tray icon and writes **nothing** to the user's saved history or
 settings, so it runs safely alongside a live break reminder.
 
@@ -50,10 +51,10 @@ Pass `-data:<folder>` in `args` to read a specific or synthetic `history.csv` /
 
 | Tier | Allows in ergo-active |
 |------|-----------------------|
-| (none) | `status`, `help`, `ui_state`, `ui_controls`, `command_list`, `activity_summary`, `activity_history`, `diagnostics`, `log_read` |
-| `write` | `break_interval_set`, `ui_act`, `ui_input` (changes stay in memory for the session) |
+| (none) | `status`, `help`, `diagnostics`, `list_windows`, `snapshot`, `wait_until_idle`, `log_read`, `job_wait`, `job_cancel`, `activity_summary`, `activity_history` |
+| `write` | `break_interval_set`, `act`, `press`, `set_text`, `run_command`, `keys`, `type_text`, `resize_window`, `window_command` (changes stay in memory for the session) |
 | `capture` | `screenshot` |
-| Refused | `file_exit` (left to a user watching `-mcp-ui:visible`; close stdin to end the session) |
+| Refused | the Exit command, including the dashboard button (left to a user watching `-mcp-ui:visible`; close stdin to end the session) |
 
 ## Application tools
 
@@ -63,7 +64,8 @@ Pass `-data:<folder>` in `args` to read a specific or synthetic `history.csv` /
 | `activity_history` | `read` | Up to 30 days of stored daily records (`days`, default 30) plus period averages (`average_score`, `average_active_minutes`, `total_breaks`) |
 | `break_interval_set` | `write` | Sets the break reminder interval (`minutes`, 20..120), syncing slider and box in memory |
 
-`ui_state` reports `break_interval_minutes`, `activity_known`, optional `notice`,
+The application's view, in `snapshot` and the acting tools' answers, reports
+`break_interval_minutes`, `activity_known`, optional `notice`,
 and `status` (`score`, `active_minutes`, `next_break_minutes`, `breaks`,
 `longest_stretch_minutes`, `micro_pauses`).
 
@@ -78,17 +80,18 @@ and `status` (`score`, `active_minutes`, `next_break_minutes`, `breaks`,
 
 ```powershell
 python ..\libdesktop\tools\mcp_client.py --exe .\exe\ergo-active-64.exe `
-  --args -data:C:\tmp\demo-ergo --allow write,capture `
+  --args=-data:C:\path\to\demo-data --allow write,capture `
   --call break_interval_set minutes=45 --call screenshot path=dashboard.png
 ```
 
 ## Testing
 
 ```powershell
-.\dd.ps1 test -L ergo-active            # runs unit, usage, dashboard, manifest, ergo_active_agent and ergo_active_mcp
+.\dd.ps1 test -L ergo-active            # usage, dashboard, agent, mcp, manifest, dd-h and alloc-sites
 ```
 
-`ergo_active_agent` runs libdesktop's smoke test and `ergo_active_mcp`
+`ergo-active-agent` runs libdesktop's smoke test and `ergo-active-mcp`
 ([tests/test_mcp_session.py](../tests/test_mcp_session.py)) exercises
 `activity_summary`, `activity_history` (against a temporary `-data:` folder) and
-`break_interval_set` headlessly.
+`break_interval_set` headlessly. It also checks that the no-tray dashboard
+offers an Exit button, but agents cannot press it.

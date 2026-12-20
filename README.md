@@ -28,25 +28,32 @@ reminds you to take regular breaks.
 - **History** — 30 days in `history.csv` and the four-hour window in
   `usage.dat`, in `%APPDATA%\ergo-active` (`$XDG_CONFIG_HOME/ergo-active`,
   `~/.config/ergo-active`, on Linux), or the folder `-data:<folder>` names. Time
-  the app was closed or the machine slept counts as time away. A write that fails
-  is logged, not dropped.
+  the app spends closed, or the machine asleep, counts as time away. A write that
+  fails is logged, not dropped.
 - **System tray** (Windows) — urgency icons, a live tooltip, balloon tips, a
-  context menu that also opens from the keyboard, and recovery when Explorer
-  restarts. Closing the window asks whether to hide it there or exit, and starting
-  a second copy shows the running one. Linux has no tray: closing exits, and the
-  window and its title carry the status and reminders.
+  click on the icon that shows the window, and recovery when Explorer
+  restarts. **Hide to tray** keeps reminders running; **Exit** stops monitoring
+  and reminders. The window's close button asks which to do. Starting a second
+  copy shows the running one. When no tray is available, the Hide button is
+  absent, closing exits, and the window and its title carry reminders.
 - **MCP server** — `ergo-active-64 -mcp` serves the dashboard, out of sight,
   over MCP ([docs/mcp.md](docs/mcp.md) and
-  [libdesktop's docs/mcp.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/mcp.md)),
+  [libdesktop's docs/mcp.md](../libdesktop/docs/mcp.md)),
   with `activity_summary`, `activity_history` and `break_interval_set`.
   A session reads the history and samples activity, but takes no instance lock,
   saves nothing and shows no tray icon, so it runs beside your reminder.
 
 ## Building
 
+For an isolated Debug sanitizer run, use `.\dd.ps1 asan -L headless` on Windows
+or `./dd asan -L headless` on Linux/macOS. The `asan`, `linux-asan` and
+`macos-asan` presets instrument the app, its tests and sibling dependencies
+with AddressSanitizer (also fatal UBSan with GCC). The executable stays in
+`build/<preset>/exe` instead of overwriting a normal Debug build.
+
 ### Windows
 
-Visual Studio with the Desktop C++ workload; `dd.ps1` finds it, CMake and Ninja.
+Visual Studio with the Desktop C++ workload (for its C compiler); `dd.ps1` finds it, CMake and Ninja.
 
 ```powershell
 .\dd.ps1 build                 # Debug and Release
@@ -54,11 +61,12 @@ Visual Studio with the Desktop C++ workload; `dd.ps1` finds it, CMake and Ninja.
 ```
 
 `exe\ergo-active-64.exe` (Debug adds `d`) links
-[libdesktop](https://github.com/ZacWalk/libdesktop) at the revision pinned in
-`cmake\dd-dependencies.json`, or a sibling `..\libdesktop` checkout. The tests
-cover the rolling window, history and failure reporting, the dashboard's layout,
-rendering, input and reminder policy, the embedded PerMonitorV2 manifest and the
-agent session, and print their check counts; none opens a window, and
+[libdesktop](../libdesktop/README.md) at the revision pinned in
+`cmake\dd-dependencies.json`, or a sibling `..\libdesktop` checkout. The C
+suites (`ergo-active-usage`, `ergo-active-dashboard`) cover the rolling window,
+history and failure reporting, the dashboard's view, input and reminder policy;
+other tests check the embedded PerMonitorV2 manifest and the agent session.
+None shows a window, and
 `ctest --preset debug -L headless -V --no-tests=error` reruns them without
 building (`release` for Release). Do not run `.\dd.ps1 run` unattended:
 it starts the app, which signals your running reminder to show itself.
@@ -77,7 +85,7 @@ ctest --preset linux-debug -L ergo-active
 ./build/linux-debug/ergo-active-64d            # ergo-active-64 in Release
 ```
 
-The executable stays in the build tree. The label adds `ergo_active_offscreen`:
+The executable stays in the build tree. The label adds `ergo-active-offscreen`:
 the dashboard on SDL's offscreen driver for two seconds, with runtime, settings
 and data folders of its own, so it neither shows nor meets a running reminder,
 then SIGTERM, which must end it cleanly; the agent test uses the same folders.
@@ -95,6 +103,9 @@ sizes), `src\res\app-icon.icns` (macOS), and `src\res\app-icon.bmp`, Linux's
 tmp\icon-128.png --size 128` exports another size, and `--variant tray-green`
 (`tray-amber`, `tray-red`) with `--output` the tray's check-and-disc motif. It
 needs only Python 3.9+ and the vendored `tools\iconlib.py`.
+
+See the [design](docs/design.md) for how samples become reminders and how the
+dashboard saves its history.
 
 ## License
 
