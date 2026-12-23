@@ -93,5 +93,6 @@ python ..\libdesktop\tools\mcp_client.py --exe .\exe\ergo-active-64.exe `
 `ergo-active-agent` runs libdesktop's smoke test and `ergo-active-mcp`
 ([tests/test_mcp_session.py](../tests/test_mcp_session.py)) exercises
 `activity_summary`, `activity_history` (against a temporary `-data:` folder) and
-`break_interval_set` headlessly. It also checks that the no-tray dashboard
-offers an Exit button, but agents cannot press it.
+`break_interval_set` headlessly. It also checks that resizing keeps the reminder
+and interval controls available, and that the no-tray dashboard offers an Exit
+button, but agents cannot press it.

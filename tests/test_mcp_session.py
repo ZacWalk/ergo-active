@@ -52,6 +52,17 @@ def main():
                     exit_press = session.call("press", {"view": "dashboard", "id": exit_buttons[0]["id"]})
                     check(exit_press.get("isError") is True, "the agent cannot press the Exit button")
 
+                for width, wide in ((700, False), (1800, True)):
+                    session.call("resize_window", {"width": width, "height": 640}, check=True)
+                    nodes = session.call("snapshot", {"view": "dashboard"}, check=True)["structuredContent"]["nodes"]
+                    names = {node["name"] for node in nodes}
+                    check(("ergo-active" in names) == wide, f"title follows the dashboard width ({width})")
+                    if wide:
+                        check(any("micro-pause" in name for name in names), "micro-pauses fit beside the slider")
+                    check({"Break interval (minutes)", "Break interval", "Exit"} <= names
+                          and any(node["id"] == 2 for node in nodes),
+                          f"notice, interval and Exit remain available ({width})")
+
                 summary = session.call("activity_summary", {"bucket_minutes": 30}, check=True)["structuredContent"]
                 check(len(summary.get("timeline", [])) == 8 and "score" in summary and "urgency" in summary,
                       f"activity_summary returns today's stats and 8x30m timeline ({len(summary.get('timeline', []))} buckets)")

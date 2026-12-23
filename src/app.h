@@ -83,7 +83,8 @@ enum
 	EA_ID_QUESTION_CANCEL,
 	EA_ID_HIDE,
 	EA_ID_EXIT,
-	EA_ID_APP_ICON
+	EA_ID_APP_ICON,
+	EA_ID_APP_NAME
 };
 
 /* The rows of the dashboard's definition that have no name, counted. */
