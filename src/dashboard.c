@@ -25,8 +25,7 @@ static const char* const posture_tips[] = {
 
 enum
 {
-	EA_POSTURE_TIPS = (int)(sizeof posture_tips / sizeof posture_tips[0]),
-	EA_TOTAL_TICKS = EA_MAX_MINUTES * EA_TICKS_PER_MINUTE
+	EA_POSTURE_TIPS = (int)(sizeof posture_tips / sizeof posture_tips[0])
 };
 
 static void add_text(ld_string_buf* text, const char* s)
@@ -98,6 +97,45 @@ static void show_eye_reminder(ea_dashboard* d)
 		set_notice(d, eye_line);
 	}
 	d->last_balloon_ticks = 0;
+	ea_usage_eye_reminder_shown(&d->usage);
+}
+
+/* The status line, and the urgency, from the stretch, the interval and today's score as they are now. */
+static void refresh_status(ea_dashboard* d)
+{
+	const int32_t delay = d->delay.value;
+	const int32_t last_break = ea_usage_last_break_minutes(&d->usage);
+	d->urgency = ea_urgency_level(last_break, delay);
+	const int32_t overdue = last_break - delay;
+	const int32_t score = ea_daily_today(&d->daily)->score;
+	if (!d->activity_known)
+	{
+		(void)snprintf(d->status, sizeof d->status, "ergo-active");
+	}
+	else if (overdue > 0)
+	{
+		(void)snprintf(d->status, sizeof d->status, "ergo-active - Break overdue by %" PRId32 "m | Score: %" PRId32,
+		               overdue, score);
+	}
+	else
+	{
+		(void)snprintf(d->status, sizeof d->status, "ergo-active - Next break in %" PRId32 "m | Score: %" PRId32,
+		               -overdue, score);
+	}
+}
+
+/* The break interval may have changed: today's score is measured against the one now set, and a status line already
+   shown says so. */
+static void interval_changed(ea_dashboard* d)
+{
+	if (d->daily.break_interval != d->delay.value)
+	{
+		ea_daily_set_break_interval(&d->daily, d->delay.value);
+		if (d->status[0] != '\0')
+		{
+			refresh_status(d);
+		}
+	}
 }
 
 void ea_dashboard_open(ea_dashboard* d, const ea_host* host, const bool stored, dd_arena* scratch)
@@ -111,6 +149,7 @@ void ea_dashboard_open(ea_dashboard* d, const ea_host* host, const bool stored, 
 	ea_daily_open(&d->daily, host, stored, scratch);
 	const int32_t saved = host->load_delay(host->ctx, EA_MIN_DELAY, EA_MAX_DELAY, EA_DEFAULT_DELAY);
 	ea_delay_init(&d->delay, EA_MIN_DELAY, EA_MAX_DELAY, saved);
+	ea_daily_set_break_interval(&d->daily, d->delay.value);
 
 	if (d->usage.error[0] != '\0')
 	{
@@ -163,6 +202,8 @@ void ea_dashboard_apply(ea_dashboard* d, const uint64_t periods, const ea_input_
 			}
 		}
 	}
+	/* Today starts at midnight whether or not the input is known to record anything in it. */
+	ea_daily_roll(&d->daily);
 
 	/* Activity the system does not report is neither use nor rest: nothing is recorded and no reminder is due. */
 	d->activity_known = input.known;
@@ -201,44 +242,34 @@ void ea_dashboard_apply(ea_dashboard* d, const uint64_t periods, const ea_input_
 		}
 	}
 
-	d->urgency = ea_urgency_level(last_break, delay);
-	const int32_t overdue = last_break - delay;
-	const int32_t score = ea_daily_today(&d->daily)->score;
-	if (!d->activity_known)
-	{
-		(void)snprintf(d->status, sizeof d->status, "ergo-active");
-	}
-	else if (overdue > 0)
-	{
-		(void)snprintf(d->status, sizeof d->status, "ergo-active - Break overdue by %" PRId32 "m | Score: %" PRId32,
-		               overdue, score);
-	}
-	else
-	{
-		(void)snprintf(d->status, sizeof d->status, "ergo-active - Next break in %" PRId32 "m | Score: %" PRId32,
-		               -overdue, score);
-	}
+	refresh_status(d);
 
-	if (++d->ticks_since_flush >= EA_FLUSH_TICKS)
+	/* Every period the call covers is one the files have not saved, a coalesced gap's as much as this one. */
+	const uint64_t unsaved = (uint64_t)d->ticks_since_flush + periods;
+	d->ticks_since_flush = unsaved < EA_FLUSH_TICKS ? (int32_t)unsaved : EA_FLUSH_TICKS;
+	if (d->ticks_since_flush >= EA_FLUSH_TICKS)
 	{
 		d->ticks_since_flush = 0;
 		ea_dashboard_flush(d);
 	}
 }
 
+/* history.csv first, then usage.dat only once it has saved: usage.dat says what the days have counted, so a save that
+   stops between the two is found when usage.dat is read, and the days neither lose nor count again what lies between. */
 void ea_dashboard_flush(ea_dashboard* d)
 {
-	if (ea_usage_flush(&d->usage, d->scratch))
-	{
-		d->reported[EA_REPORT_USAGE][0] = '\0';
-	}
-	else
-	{
-		report(d, EA_REPORT_USAGE, "usage", d->usage.error);
-	}
-	if (ea_daily_flush(&d->daily, d->scratch))
+	const bool history_saved = ea_daily_flush(&d->daily, d->scratch);
+	if (history_saved)
 	{
 		d->reported[EA_REPORT_HISTORY][0] = '\0';
+		if (ea_usage_flush(&d->usage, d->scratch))
+		{
+			d->reported[EA_REPORT_USAGE][0] = '\0';
+		}
+		else
+		{
+			report(d, EA_REPORT_USAGE, "usage", d->usage.error);
+		}
 	}
 	else
 	{
@@ -286,27 +317,32 @@ bool ea_dashboard_edit_changed(ea_dashboard* d, const dd_string typed)
 	if (digits_only)
 	{
 		ea_delay_text_changed(&d->delay, typed);
+		interval_changed(d);
 		return false;
 	}
 
 	ea_delay_text_changed(&d->delay, dd_string_make(digits, count));
 	d->delay.version += 1;
+	interval_changed(d);
 	return true;
 }
 
 void ea_dashboard_edit_committed(ea_dashboard* d)
 {
 	ea_delay_commit(&d->delay);
+	interval_changed(d);
 }
 
 void ea_dashboard_slider_moved(ea_dashboard* d, const int32_t value)
 {
 	ea_delay_set_value(&d->delay, value);
+	interval_changed(d);
 }
 
 int32_t ea_dashboard_set_break_interval(ea_dashboard* d, const int32_t minutes)
 {
 	ea_delay_set_value(&d->delay, minutes);
+	interval_changed(d);
 	return d->delay.value;
 }
 
@@ -389,7 +425,7 @@ void ea_dashboard_agent_summary(const ea_dashboard* d, const int32_t bucket_minu
 	txt_json_writer_array(json);
 
 	/* Oldest to newest buckets covering the four-hour rolling window. */
-	for (int32_t end_tick = EA_TOTAL_TICKS; end_tick > 0; end_tick -= ticks_per_bucket)
+	for (int32_t end_tick = EA_WINDOW_TICKS; end_tick > 0; end_tick -= ticks_per_bucket)
 	{
 		const int32_t start_tick = end_tick - ticks_per_bucket > 0 ? end_tick - ticks_per_bucket : 0;
 		int32_t keyboard = 0;

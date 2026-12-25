@@ -154,6 +154,7 @@ typedef struct ea_app
 	bool instance_locked; /* this run holds the single-instance lock */
 	bool receiving;       /* this run answers a second launch */
 	bool arenas_ready;
+	uint32_t signal_gate;        /* whether a second launch is taken, read and written atomically: see receive_signal */
 	int32_t tray_level;          /* the urgency the tray icon shows, -1 before any */
 	uint64_t data_version;       /* moves whenever the activity data moves: the pictures are drawn again from it */
 	uint64_t edit_version;       /* the delay's version the edit last showed */

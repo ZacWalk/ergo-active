@@ -237,28 +237,51 @@ ea_input_sample ea_native_input_sample(void)
 	const int64_t previous = x11.last_input_ns;
 	x11.has_last_input = true;
 	x11.last_input_ns = latest;
-	sample.known = true;
 
-	/* As on Windows, input since the last sample is counted once, and as the mouse's only if the pointer moved. */
-	const int64_t margin = 20000000;
-	if (!had_previous || latest <= previous + margin)
+	/* As on Windows: the first sample has nothing to compare with, so it is unknown rather than idle. */
+	if (!had_previous)
 	{
 		return sample;
 	}
 
+	/* Input since the last sample is counted once, and as the mouse's only if the pointer moved. */
+	const int64_t margin = 20000000;
+	if (latest <= previous + margin)
+	{
+		int x = 0;
+		int y = 0;
+		if (!x11.has_pointer && x11_pointer(&x, &y))
+		{
+			x11.pointer_x = x;
+			x11.pointer_y = y;
+			x11.has_pointer = true;
+		}
+		sample.known = true;
+		return sample;
+	}
+
+	/* Input arrived: where the pointer cannot be read, or was not read before, which device it came from is unknown,
+	   and the sample is unknown rather than idle. */
 	int x = 0;
 	int y = 0;
-	const bool pointer = x11_pointer(&x, &y);
-	const bool moved = pointer && x11.has_pointer && (x != x11.pointer_x || y != x11.pointer_y);
-	if (pointer)
+	if (!x11_pointer(&x, &y))
 	{
-		x11.pointer_x = x;
-		x11.pointer_y = y;
-		x11.has_pointer = true;
+		x11.has_pointer = false;
+		return sample;
 	}
-	const ea_input_counts counts = ea_classify_input(true, moved, pointer, false);
+	const bool had_pointer = x11.has_pointer;
+	const bool moved = had_pointer && (x != x11.pointer_x || y != x11.pointer_y);
+	x11.pointer_x = x;
+	x11.pointer_y = y;
+	x11.has_pointer = true;
+	if (!had_pointer)
+	{
+		return sample;
+	}
+	const ea_input_counts counts = ea_classify_input(true, moved, true, false);
 	sample.mouse = counts.mouse;
 	sample.keyboard = counts.keyboard;
+	sample.known = true;
 #endif
 	return sample;
 }

@@ -605,7 +605,7 @@ void ea_ask_close(void)
 void ea_pie_figures(const ea_dashboard* d, float* segments, int32_t* percents)
 {
 	const ea_daily_record* today = ea_daily_today(&d->daily);
-	const int32_t off = EA_MAX_USES - today->keyboard_ticks - today->mouse_ticks - today->idle_ticks -
+	const int32_t off = EA_WINDOW_TICKS - today->keyboard_ticks - today->mouse_ticks - today->idle_ticks -
 	                    today->locked_ticks;
 	float total = 0.0f;
 	segments[0] = (float)today->keyboard_ticks;
@@ -820,7 +820,7 @@ static void paint_graph(ea_app* a, const ui_paint_event* paint)
 	for (int32_t i = 0; i < EA_AXIS_MARKS; ++i)
 	{
 		const int32_t x = plot.right -
-		                  (int32_t)((int64_t)axis_marks[i] * EA_TICKS_PER_MINUTE * width / (int64_t)EA_MAX_USES);
+		                  (int32_t)((int64_t)axis_marks[i] * EA_TICKS_PER_MINUTE * width / (int64_t)EA_WINDOW_TICKS);
 		const ld_rect tick = {x, plot.bottom, x + tick_width, plot.bottom + scaled(paint->scale, EA_TICK_HEIGHT)};
 		draw_list_fill_rect(paint->rec, tick, axis);
 	}

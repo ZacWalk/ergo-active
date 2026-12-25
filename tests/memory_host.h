@@ -1,6 +1,6 @@
 /* memory_host.h - the model's host for the tests: its files, the break interval and the log are kept in memory, and any of them can
    be made to fail. The clock is the store's, a fixed instant unless a test sets one, and the day of an instant is UTC's, so no
-   test depends on when it runs or on the zone it runs in. */
+   test depends on when it runs or on the zone it runs in. A file's age is what the test sets, 0 unless it sets one. */
 
 #ifndef EA_TESTS_MEMORY_HOST_H
 #define EA_TESTS_MEMORY_HOST_H
@@ -31,11 +31,14 @@ typedef struct memory_store
 	size_t usage_len;
 	bool has_usage;
 	bool fail_writes;   /* every file write fails with "test publication failure" */
+	bool fail_usage;    /* writing usage.dat alone fails, as a save that stops after history.csv */
 	bool fail_reads;    /* every file read fails with "test read failure" */
 	bool fail_settings; /* saving the break interval fails */
 	bool has_delay;
 	int32_t delay;
-	int64_t now; /* the clock, in the system's time unit; 0 is memory_default_now */
+	int64_t now;         /* the clock, in the system's time unit; 0 is memory_default_now */
+	int64_t usage_age;   /* seconds since usage.dat was written, as the host reports it */
+	int64_t history_age; /* seconds since history.csv was written, as the host reports it */
 	int32_t file_writes;
 	int32_t delay_writes;
 	int32_t log_lines;
@@ -91,7 +94,7 @@ static inline dd_status memory_write(void* ctx, const dd_string name, const dd_v
 	const bool history = dd_string_eq(name, dd_string_cstr("history.csv"));
 	uint8_t* target = history ? memory->history : memory->usage;
 	const size_t capacity = history ? MEMORY_HISTORY_BYTES : MEMORY_USAGE_BYTES;
-	if (memory->fail_writes)
+	if (memory->fail_writes || (memory->fail_usage && !history))
 	{
 		return memory_fail(error, DD_IO, "test publication failure");
 	}
@@ -119,9 +122,8 @@ static inline dd_status memory_write(void* ctx, const dd_string name, const dd_v
 
 static inline int64_t memory_seconds(void* ctx, const dd_string name)
 {
-	(void)ctx;
-	(void)name;
-	return 0;
+	const memory_store* memory = ctx;
+	return dd_string_eq(name, dd_string_cstr("history.csv")) ? memory->history_age : memory->usage_age;
 }
 
 static inline int64_t memory_utc_now(void* ctx)

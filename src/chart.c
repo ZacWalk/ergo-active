@@ -89,7 +89,7 @@ bool ea_chart_graph(const ea_tick* uses, const uint8_t* break_markers, const int
 		return false;
 	}
 
-	/* The plot holds the whole window the usage keeps - its four hours - however wide it is: each column is the mean of the
+	/* The plot holds the four hours the window shows, however wide it is: each column is the mean of the
 	   ticks it covers, the newest on the right, smoothed by two passes of a box filter. */
 	const size_t columns = (size_t)width;
 	float* column_mouse = dd_arena_alloc_uninit(arena, columns * sizeof(float), 1);
@@ -115,7 +115,7 @@ bool ea_chart_graph(const ea_tick* uses, const uint8_t* break_markers, const int
 		return false;
 	}
 
-	const int32_t ticks = EA_MAX_USES;
+	const int32_t ticks = EA_WINDOW_TICKS;
 	for (int32_t i = 0; i < width; ++i)
 	{
 		const int32_t first = (int32_t)((int64_t)i * ticks / width);

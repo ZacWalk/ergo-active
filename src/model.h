@@ -19,6 +19,9 @@ enum
 	EA_MAX_MINUTES = 240,
 	EA_THREE_MINUTES = 3 * EA_TICKS_PER_MINUTE,
 	EA_MAX_USES = EA_THREE_MINUTES + EA_MAX_MINUTES * EA_TICKS_PER_MINUTE,
+	/* The four hours the charts and the agent show: the window's newest ticks. It keeps EA_THREE_MINUTES more than it
+	   shows. */
+	EA_WINDOW_TICKS = EA_MAX_MINUTES * EA_TICKS_PER_MINUTE,
 	/* About twenty seconds of no input is a micro-pause. */
 	EA_MICRO_PAUSE_TICKS = 2,
 	EA_SECONDS_PER_TICK = 60 / EA_TICKS_PER_MINUTE,
@@ -92,6 +95,11 @@ typedef struct ea_usage
 	int32_t last_break;
 	int32_t now_break;
 	bool break_while_closed;
+	/* The 20-20-20 rule: the twenty-minute marks of the stretch since the last break already passed, and whether the
+	   last of them is still to be shown. Kept until shown, so a mark a coalesced period or a throttled check passes over
+	   is not lost. */
+	int32_t eye_mark;
+	bool eye_due;
 	char error[EA_ERROR_BYTES]; /* the last storage error, empty when none */
 } ea_usage;
 
@@ -159,24 +167,35 @@ typedef struct ea_input_counts
 /* ---- The rolling window ---------------------------------------------------------------------------------------------- */
 
 /* Starts a window; a stored one loads the file the host holds, into scratch, unless it is damaged, and where the file
-   cannot be read it is no longer stored, so the file is kept as it is. */
+   cannot be read it is no longer stored, so the file is kept as it is. The time since usage.dat was written is aged as
+   time away; where history.csv was written after it, a save whose usage.dat did not follow, the days already count the
+   time between the two, so only the time since history.csv is away. */
 void ea_usage_open(ea_usage* usage, const ea_host* host, bool stored, dd_arena* scratch);
 ea_step_events ea_usage_step(ea_usage* usage, int64_t mouse, int64_t keyboard);
 /* Advances over time the timer never saw, as idle ticks. */
 ea_step_events ea_usage_age(ea_usage* usage, int64_t ticks);
 /* A break completed while the application was closed, reported once. */
 bool ea_usage_take_break_while_closed(ea_usage* usage);
+/* Saves usage.dat. Saved after history.csv, and only once it has saved: usage.dat says what the days have counted. */
 bool ea_usage_flush(ea_usage* usage, dd_arena* scratch);
 int32_t ea_usage_last_break_minutes(const ea_usage* usage);
 bool ea_usage_is_active(const ea_usage* usage);
 int32_t ea_usage_urgency(const ea_usage* usage, int32_t delay_minutes);
 int32_t ea_usage_minutes_until_warning(const ea_usage* usage, int32_t delay_minutes);
+/* Whether an eye reminder is due: a twenty-minute mark of the stretch has passed since the last was shown, and the
+   input is active now. */
 bool ea_usage_should_show_eye_reminder(const ea_usage* usage);
+/* The eye reminder was shown: the next is due at the next twenty-minute mark. */
+void ea_usage_eye_reminder_shown(ea_usage* usage);
 
 /* ---- The day's figures ----------------------------------------------------------------------------------------------- */
 
 /* Starts the days; stored ones load history.csv, into scratch, as the window loads its file. */
 void ea_daily_open(ea_daily* daily, const ea_host* host, bool stored, dd_arena* scratch);
+/* Starts today's record where the local day has changed since the last, whether or not any input was recorded. */
+void ea_daily_roll(ea_daily* daily);
+/* The break interval the score is measured against changed: today's score is measured again. */
+void ea_daily_set_break_interval(ea_daily* daily, int32_t break_interval);
 void ea_daily_record_tick(ea_daily* daily, const ea_tick_sample* sample);
 void ea_daily_record_break(ea_daily* daily);
 void ea_daily_record_micro_pause(ea_daily* daily);

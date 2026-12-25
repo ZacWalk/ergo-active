@@ -335,7 +335,37 @@ static void test_storage_round_trip(dd_test* t)
 	done();
 }
 
+/* The 20-20-20 rule: a twenty-minute mark is due until shown, wherever the stretch passes it, and a break starts the
+   marks again. */
+static void test_an_eye_mark_stays_due_until_shown(dd_test* t)
+{
+	static ea_usage usage;
+	begin(t);
+	ea_usage_open(&usage, &host, false, &scratch);
+	work(&usage, 19);
+	(void)ea_usage_step(&usage, 1, 0);
+	DD_EXPECT(t, !ea_usage_should_show_eye_reminder(&usage));
+	/* a gap passes the mark; the mark is still due once the input is active again */
+	(void)ea_usage_age(&usage, EA_TICKS_PER_MINUTE);
+	work(&usage, 1);
+	DD_EXPECT(t, ea_usage_should_show_eye_reminder(&usage));
+	work(&usage, 1);
+	DD_EXPECT(t, ea_usage_should_show_eye_reminder(&usage));
+	ea_usage_eye_reminder_shown(&usage);
+	DD_EXPECT(t, !ea_usage_should_show_eye_reminder(&usage));
+	work(&usage, 17);
+	DD_EXPECT(t, !ea_usage_should_show_eye_reminder(&usage));
+	work(&usage, 1);
+	DD_EXPECT(t, ea_usage_should_show_eye_reminder(&usage));
+	/* a break clears what was due */
+	(void)ea_usage_age(&usage, EA_THREE_MINUTES);
+	work(&usage, 1);
+	DD_EXPECT(t, !ea_usage_should_show_eye_reminder(&usage));
+	done();
+}
+
 static const dd_test_case cases[] = {
+	{"an_eye_mark_stays_due_until_shown", test_an_eye_mark_stays_due_until_shown},
 	{"gaps_count_as_time_away", test_gaps_count_as_time_away},
 	{"a_break_can_straddle_a_gap", test_a_break_can_straddle_a_gap},
 	{"long_gaps", test_long_gaps},

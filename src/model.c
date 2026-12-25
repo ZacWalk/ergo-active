@@ -114,7 +114,35 @@ static int32_t add_ticks(const int32_t count, const int64_t ticks)
 	return ticks >= (int64_t)INT32_MAX - count ? INT32_MAX : (int32_t)(count + ticks);
 }
 
+/* The stretch since the last break moved: a twenty-minute mark it passed is due until shown, and a break starts the
+   marks again. */
+static void track_eye(ea_usage* usage)
+{
+	if (usage->last_break == 0)
+	{
+		usage->eye_mark = 0;
+		usage->eye_due = false;
+		return;
+	}
+	const int32_t mark = usage->last_break / EA_TWENTY_MINUTES;
+	if (mark > usage->eye_mark)
+	{
+		usage->eye_mark = mark;
+		usage->eye_due = true;
+	}
+}
+
 /* ---- The rolling window ----------------------------------------------------------------------------------------------- */
+
+/* Moves the window on by ticks it holds no input for. */
+static void shift_window(ea_usage* usage, const int64_t ticks)
+{
+	const size_t shift = (size_t)(ticks < EA_MAX_USES ? ticks : EA_MAX_USES);
+	memmove(&usage->uses[shift], &usage->uses[0], sizeof usage->uses[0] * (EA_MAX_USES - shift));
+	memset(&usage->uses[0], 0, sizeof usage->uses[0] * shift);
+	memmove(&usage->break_markers[shift], &usage->break_markers[0], EA_MAX_USES - shift);
+	memset(&usage->break_markers[0], 0, shift);
+}
 
 static void usage_load(ea_usage* usage, dd_arena* scratch)
 {
@@ -173,9 +201,24 @@ static void usage_load(ea_usage* usage, dd_arena* scratch)
 		return;
 	}
 
-	const int64_t away_seconds = usage->host->seconds_since_written(usage->host->ctx, dd_string_cstr("usage.dat"));
-	const int64_t away = away_seconds > 0 ? away_seconds : 0;
-	const ea_step_events gap = ea_usage_age(usage, away / EA_SECONDS_PER_TICK);
+	const int64_t usage_age = usage->host->seconds_since_written(usage->host->ctx, dd_string_cstr("usage.dat"));
+	const int64_t history_age = usage->host->seconds_since_written(usage->host->ctx, dd_string_cstr("history.csv"));
+	const int64_t written = usage_age > 0 ? usage_age : 0;
+	/* history.csv is saved first and usage.dat after it. A usage.dat older than history.csv, by more than a tick, is a
+	   save that stopped between them: the days already count the run between the two, whose input this window never
+	   kept. That run moves the window on with nothing in it, as a stretch without a break, so a break it held is not
+	   counted again; only the time since history.csv was written is time away. */
+	const int64_t counted = history_age > 0 && written - history_age > EA_SECONDS_PER_TICK ? written - history_age : 0;
+	const int64_t counted_ticks = counted / EA_SECONDS_PER_TICK;
+	const int64_t away_ticks = written / EA_SECONDS_PER_TICK - counted_ticks;
+	if (counted_ticks > 0)
+	{
+		shift_window(usage, counted_ticks);
+		usage->now_break = 0;
+		usage->last_break = add_ticks(usage->last_break, counted_ticks);
+	}
+	const ea_step_events gap = ea_usage_age(usage, away_ticks);
+	const int64_t away = written - counted;
 	const int64_t now = usage->host->utc_now(usage->host->ctx);
 	usage->break_while_closed = gap.break_completed && same_day(usage->host, now - away * 10000000, now);
 }
@@ -227,6 +270,9 @@ void ea_usage_open(ea_usage* usage, const ea_host* host, const bool stored, dd_a
 	{
 		usage_load(usage, scratch);
 	}
+	/* The marks a loaded stretch has passed were the last run's to show. */
+	usage->eye_mark = usage->last_break / EA_TWENTY_MINUTES;
+	usage->eye_due = false;
 }
 
 ea_step_events ea_usage_step(ea_usage* usage, const int64_t mouse, const int64_t keyboard)
@@ -270,6 +316,7 @@ ea_step_events ea_usage_step(ea_usage* usage, const int64_t mouse, const int64_t
 	{
 		fill_markers(usage, usage->now_break);
 	}
+	track_eye(usage);
 	return events;
 }
 
@@ -281,11 +328,7 @@ ea_step_events ea_usage_age(ea_usage* usage, const int64_t ticks)
 		return events;
 	}
 
-	const size_t shift = (size_t)(ticks < EA_MAX_USES ? ticks : EA_MAX_USES);
-	memmove(&usage->uses[shift], &usage->uses[0], sizeof usage->uses[0] * (EA_MAX_USES - shift));
-	memset(&usage->uses[0], 0, sizeof usage->uses[0] * shift);
-	memmove(&usage->break_markers[shift], &usage->break_markers[0], EA_MAX_USES - shift);
-	memset(&usage->break_markers[0], 0, shift);
+	shift_window(usage, ticks);
 
 	/* Capped: past a full window the idle run's length no longer changes anything. */
 	const int32_t idle_before = usage->now_break;
@@ -302,6 +345,7 @@ ea_step_events ea_usage_age(ea_usage* usage, const int64_t ticks)
 	{
 		usage->last_break = add_ticks(usage->last_break, ticks);
 	}
+	track_eye(usage);
 	return events;
 }
 
@@ -338,14 +382,15 @@ int32_t ea_usage_minutes_until_warning(const ea_usage* usage, const int32_t dela
 	return left > 0 ? left : 0;
 }
 
-/* The 20-20-20 rule: fires every twenty minutes of continuous activity. */
+/* The 20-20-20 rule: due at each twenty minutes of the stretch without a break, and shown once the input is active. */
 bool ea_usage_should_show_eye_reminder(const ea_usage* usage)
 {
-	if (usage->last_break == 0)
-	{
-		return false;
-	}
-	return (usage->last_break % EA_TWENTY_MINUTES) == 0 && ea_usage_is_active(usage);
+	return usage->eye_due && ea_usage_is_active(usage);
+}
+
+void ea_usage_eye_reminder_shown(ea_usage* usage)
+{
+	usage->eye_due = false;
 }
 
 /* ---- The day's figures ------------------------------------------------------------------------------------------------ */
@@ -566,6 +611,18 @@ void ea_daily_open(ea_daily* daily, const ea_host* host, const bool stored, dd_a
 		daily_load(daily, scratch);
 	}
 	ensure_today(daily);
+}
+
+void ea_daily_roll(ea_daily* daily)
+{
+	ensure_today(daily);
+}
+
+void ea_daily_set_break_interval(ea_daily* daily, const int32_t break_interval)
+{
+	ea_daily_record* today = today_record(daily);
+	daily->break_interval = break_interval;
+	today->score = ea_daily_compute_score(today, daily->break_interval);
 }
 
 void ea_daily_record_tick(ea_daily* daily, const ea_tick_sample* sample)

@@ -475,22 +475,143 @@ static void test_frame_teardown_flushes(dd_test* t)
 }
 
 /* regression: a store's failure is logged once while it persists, and again after that store has saved, so the log shows
-   each outage a user has had rather than only the first */
+   each outage a user has had rather than only the first. usage.dat is not written while history.csv fails. */
 static void test_a_recovered_failure_is_logged_again(dd_test* t)
 {
 	ea_app* a = open_dashboard(t, true);
 	store.fail_writes = true;
 	ea_dashboard_flush(&a->dashboard);
-	DD_EXPECT_EQ_I64(t, 2, store.log_lines); /* usage and history */
+	DD_EXPECT_EQ_I64(t, 1, store.log_lines); /* history; usage.dat waits for it */
 	ea_dashboard_flush(&a->dashboard);
-	DD_EXPECT_EQ_I64(t, 2, store.log_lines);
+	DD_EXPECT_EQ_I64(t, 1, store.log_lines);
 
 	store.fail_writes = false;
 	ea_dashboard_flush(&a->dashboard);
 	store.fail_writes = true;
 	ea_dashboard_flush(&a->dashboard);
-	DD_EXPECT_EQ_I64(t, 4, store.log_lines);
+	DD_EXPECT_EQ_I64(t, 2, store.log_lines);
+
+	/* usage.dat's own failure, after history.csv has saved */
 	store.fail_writes = false;
+	store.fail_usage = true;
+	ea_dashboard_flush(&a->dashboard);
+	DD_EXPECT_EQ_I64(t, 3, store.log_lines);
+	DD_EXPECT(t, contains_c(store.last_log, "usage"));
+	store.fail_usage = false;
+	done(a);
+}
+
+/* regression: a save that stops after history.csv counts a break neither twice nor not at all. The break the days count
+   completed between the two files' saves; on the next start the time since usage.dat was saved is not taken as time away
+   again, so the break is not reported a second time. */
+static void test_a_torn_save_does_not_count_a_break_twice(dd_test* t)
+{
+	ea_app* a = open_dashboard(t, true);
+	for (int32_t tick = 1; tick <= 5; ++tick)
+	{
+		timer_at(a, (uint64_t)tick * EA_PERIOD_MS, typing, false);
+	}
+	for (int32_t tick = 6; tick <= 10; ++tick)
+	{
+		timer_at(a, (uint64_t)tick * EA_PERIOD_MS, idle_known, false);
+	}
+	ea_dashboard_flush(&a->dashboard); /* both files: five idle ticks, no break yet */
+	for (int32_t tick = 11; tick <= 10 + EA_THREE_MINUTES - 5; ++tick)
+	{
+		timer_at(a, (uint64_t)tick * EA_PERIOD_MS, idle_known, false);
+	}
+	DD_EXPECT_EQ_I64(t, 1, today(a)->break_count);
+	store.fail_usage = true;
+	ea_dashboard_flush(&a->dashboard); /* history.csv holds the break; usage.dat does not follow */
+	store.fail_usage = false;
+
+	/* restarted thirty seconds after history.csv, which was saved 130 seconds after usage.dat */
+	store.history_age = 30;
+	store.usage_age = 30 + 130;
+	ea_dashboard_open(&a->dashboard, &host, true, &a->scratch);
+	ea_dashboard_attach(&a->dashboard, 0);
+	DD_EXPECT_EQ_I64(t, 1, today(a)->break_count);
+	/* the window has moved on by the whole time since usage.dat was saved: the last typed tick is sixteen further back */
+	DD_EXPECT_EQ_I64(t, 1, a->dashboard.usage.uses[5 + 16].keyboard);
+	DD_EXPECT_EQ_I64(t, 0, a->dashboard.usage.uses[4 + 16].keyboard);
+
+	/* a break that did complete while closed, after history.csv was saved, is counted */
+	store.history_age = 30 + EA_THREE_MINUTES * EA_SECONDS_PER_TICK;
+	store.usage_age = store.history_age + 130;
+	ea_dashboard_open(&a->dashboard, &host, true, &a->scratch);
+	ea_dashboard_attach(&a->dashboard, 0);
+	DD_EXPECT_EQ_I64(t, 2, today(a)->break_count);
+	done(a);
+}
+
+/* regression: periods a late timer coalesces count toward the next save as much as the periods it sees one by one */
+static void test_coalesced_periods_count_toward_a_save(dd_test* t)
+{
+	ea_app* a = open_dashboard(t, true);
+	timer_at(a, EA_PERIOD_MS, typing, false);
+	DD_EXPECT_EQ_I64(t, 0, store.file_writes);
+	timer_at(a, (uint64_t)EA_FLUSH_TICKS * EA_PERIOD_MS, typing, false);
+	DD_EXPECT_EQ_I64(t, 2, store.file_writes);
+	DD_EXPECT_EQ_I64(t, 0, a->dashboard.ticks_since_flush);
+	done(a);
+}
+
+/* regression: today starts at midnight while the input is unknown, as it does while it is reported */
+static void test_midnight_rolls_today_without_known_input(dd_test* t)
+{
+	ea_app* a = ea_app_state();
+	memset(&store, 0, sizeof store);
+	store.now = memory_default_now + INT64_C(11) * 60 * 60 * 10000000; /* 23:00 */
+	host = memory_host(&store);
+	dd_arena_init_growable(&a->scratch, t->alloc, 0);
+	ea_dashboard_open(&a->dashboard, &host, false, &a->scratch);
+	ea_dashboard_attach(&a->dashboard, 0);
+	DD_EXPECT(t, strcmp(today(a)->date, "2026-03-04") == 0);
+
+	store.now += INT64_C(2) * 60 * 60 * 10000000; /* 01:00 the next day */
+	timer_at(a, EA_PERIOD_MS, unknown, false);
+	DD_EXPECT(t, strcmp(today(a)->date, "2026-03-05") == 0);
+	DD_EXPECT_EQ_I64(t, 100, today(a)->score);
+	done(a);
+}
+
+/* regression: today's score is measured against the break interval as soon as it changes, not at the next sample */
+static void test_a_new_interval_rescores_today(dd_test* t)
+{
+	ea_app* a = open_dashboard(t, false);
+	set_tray(a, true);
+	(void)shown(a);
+	for (int32_t tick = 1; tick <= 45 * EA_TICKS_PER_MINUTE; ++tick)
+	{
+		timer_at(a, (uint64_t)tick * EA_PERIOD_MS, typing, false);
+	}
+	DD_EXPECT_EQ_I64(t, 100, today(a)->score);
+
+	move_slider(a, 30.0);
+	DD_EXPECT_EQ_I64(t, ea_daily_compute_score(today(a), 30), today(a)->score);
+	DD_EXPECT(t, today(a)->score < 100);
+	DD_EXPECT(t, contains_c(a->dashboard.status, "Break overdue"));
+
+	DD_EXPECT_EQ_I64(t, 60, ea_dashboard_set_break_interval(&a->dashboard, 60));
+	DD_EXPECT_EQ_I64(t, 100, today(a)->score);
+	done(a);
+}
+
+/* regression: a twenty-minute mark a coalesced period passes over is shown, not skipped */
+static void test_an_eye_reminder_is_not_skipped(dd_test* t)
+{
+	ea_app* a = open_dashboard(t, false);
+	const int32_t mark = 20 * EA_TICKS_PER_MINUTE;
+	set_tray(a, true);
+	for (int32_t tick = 1; tick < mark; ++tick)
+	{
+		timer_at(a, (uint64_t)tick * EA_PERIOD_MS, typing, false);
+	}
+	DD_EXPECT(t, !a->dashboard.balloon.pending);
+	timer_at(a, (uint64_t)(mark + 1) * EA_PERIOD_MS, typing, false);
+	DD_EXPECT(t, a->dashboard.balloon.pending);
+	DD_EXPECT(t, contains_c(a->dashboard.balloon.title, "20-20-20"));
+	DD_EXPECT(t, !ea_usage_should_show_eye_reminder(&a->dashboard.usage));
 	done(a);
 }
 
@@ -747,6 +868,11 @@ static const dd_test_case cases[] = {
 	{"sampling_flush_and_session_events", test_sampling_flush_and_session_events},
 	{"frame_teardown_flushes", test_frame_teardown_flushes},
 	{"a_recovered_failure_is_logged_again", test_a_recovered_failure_is_logged_again},
+	{"a_torn_save_does_not_count_a_break_twice", test_a_torn_save_does_not_count_a_break_twice},
+	{"coalesced_periods_count_toward_a_save", test_coalesced_periods_count_toward_a_save},
+	{"midnight_rolls_today_without_known_input", test_midnight_rolls_today_without_known_input},
+	{"a_new_interval_rescores_today", test_a_new_interval_rescores_today},
+	{"an_eye_reminder_is_not_skipped", test_an_eye_reminder_is_not_skipped},
 	{"unknown_activity", test_unknown_activity},
 	{"without_a_tray", test_without_a_tray},
 	{"shared_controls_and_policy_state", test_shared_controls_and_policy_state},
